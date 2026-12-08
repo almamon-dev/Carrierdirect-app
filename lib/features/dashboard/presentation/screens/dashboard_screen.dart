@@ -5,11 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+import '../../../../app/config/app_config.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../../../core/constants/api_constants.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/routes/app_routes.dart';
+import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
+import '../../../../core/utils/driver_verification_guard.dart';
 import '../../../../services/google_navigation_service.dart';
 import '../../../../services/order_gps_tracker_service.dart';
 import '../../../chat/presentation/screens/chat_inbox_screen.dart';
@@ -59,7 +62,9 @@ class _DashboardScreenState extends State<DashboardScreen>
     if (_cachedAuthToken != null && _cachedAuthToken!.isNotEmpty) {
       return _cachedAuthToken;
     }
-    _cachedAuthToken = await SecureStorage().read(AppConstants.keyAuthToken);
+    _cachedAuthToken =
+        await SecureStorage().read(AppConstants.keyAuthToken) ??
+        await LocalStorage().getString(AppConstants.keyAuthToken);
     return _cachedAuthToken;
   }
 
@@ -358,13 +363,18 @@ class _DashboardScreenState extends State<DashboardScreen>
       ),
     );
 
-    // Check Driver Verification Gatekeeper on first frame
+    // Check Driver Verification Gatekeeper before loading dashboard data
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _checkComplianceGate();
-      _fetchDashboardOverview();
-      _fetchUnreadNotificationCount();
-      _startBackgroundNotificationPoller();
+      _initializeVerifiedDashboard();
     });
+  }
+
+  Future<void> _initializeVerifiedDashboard() async {
+    final verified = await _checkComplianceGate();
+    if (!verified || !mounted) return;
+    _fetchDashboardOverview();
+    _fetchUnreadNotificationCount();
+    _startBackgroundNotificationPoller();
   }
 
   @override
@@ -400,7 +410,6 @@ class _DashboardScreenState extends State<DashboardScreen>
       final headers = {
         'Accept': 'application/json',
         'Authorization': 'Bearer $token',
-        'ngrok-skip-browser-warning': 'true',
       };
 
       final dashUri = Uri.parse(
@@ -417,7 +426,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             .timeout(const Duration(seconds: 12))
             .then<http.Response?>((r) => r)
             .catchError((e) {
-          debugPrint('Dashboard API error: $e');
+          AppConfig.debugLog('Dashboard API error: $e');
           return null;
         }),
         http
@@ -425,7 +434,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             .timeout(const Duration(seconds: 12))
             .then<http.Response?>((r) => r)
             .catchError((e) {
-          debugPrint('Shipments API error: $e');
+          AppConfig.debugLog('Shipments API error: $e');
           return null;
         }),
       ]);
@@ -530,7 +539,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       } catch (_) {}
       return;
     } catch (e) {
-      debugPrint('Error fetching dashboard: $e');
+      AppConfig.debugLog('Error fetching dashboard: $e');
     } finally {
       if (mounted && _isLoadingDashboard) {
         setState(() => _isLoadingDashboard = false);
@@ -553,7 +562,6 @@ class _DashboardScreenState extends State<DashboardScreen>
             headers: {
               'Accept': 'application/json',
               'Authorization': 'Bearer $token',
-              'ngrok-skip-browser-warning': 'true',
             },
           )
           .timeout(const Duration(seconds: 8));
@@ -622,66 +630,102 @@ class _DashboardScreenState extends State<DashboardScreen>
     } catch (_) {}
   }
 
-  Future<void> _checkComplianceGate() async {
+  Future<bool> _checkComplianceGate() async {
     try {
       final token = await _getAuthToken();
-      if (token != null && token.isNotEmpty) {
-        final uri = Uri.parse(
-          '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
-        );
-        final res = await http
-            .get(
-              uri,
-              headers: {
-                'Accept': 'application/json',
-                'Authorization': 'Bearer $token',
-                'ngrok-skip-browser-warning': 'true',
-              },
-            )
-            .timeout(const Duration(seconds: 8));
-
-        if (res.statusCode == 200) {
-          final data =
-              jsonDecode(res.body)['data'] as Map<String, dynamic>? ?? {};
-          final verificationMap =
-              data['verification'] as Map<String, dynamic>? ?? {};
-          final isVerified =
-              data['is_verified'] == true ||
-              verificationMap['is_verified'] == true;
-          final status =
-              (data['verification_status'] ?? verificationMap['status'] ?? '')
-                  .toString()
-                  .toLowerCase();
-
-          if (!isVerified || (status != 'verified' && status != 'approved')) {
-            if (mounted) {
-              Navigator.of(context).pushNamedAndRemoveUntil(
-                AppRoutes.adminApproval,
-                (route) => false,
-              );
-              return;
-            }
-          } else {
-            if (mounted) {
-              setState(() {
-                _isComplianceVerified = true;
-                if (data['name'] != null) {
-                  _headerDriverName = data['name'].toString();
-                }
-                if (data['profile_picture'] != null) {
-                  _headerAvatarUrl = data['profile_picture'].toString();
-                }
-              });
-            }
-            return;
-          }
+      if (token == null || token.isEmpty) {
+        if (mounted) {
+          Navigator.of(context)
+              .pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
         }
+        return false;
+      }
+
+      final uri = Uri.parse(
+        '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
+      );
+      final res = await http
+          .get(
+            uri,
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (res.statusCode == 401) {
+        if (mounted) {
+          Navigator.of(context)
+              .pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
+        }
+        return false;
+      }
+
+      if (res.statusCode == 200) {
+        final data =
+            jsonDecode(res.body)['data'] as Map<String, dynamic>? ?? {};
+        final verificationMap =
+            data['verification'] as Map<String, dynamic>? ?? {};
+        final isVerifiedFlag =
+            data['is_verified'] == true ||
+            data['is_verified'] == 1 ||
+            verificationMap['is_verified'] == true ||
+            verificationMap['is_verified'] == 1;
+        final status =
+            (data['verification_status'] ?? verificationMap['status'] ?? '')
+                .toString()
+                .toLowerCase();
+
+        await DriverVerificationGuard.syncCachedVerification(
+          isVerified: isVerifiedFlag,
+          status: status,
+        );
+
+        if (!DriverVerificationGuard.isAdminVerified(
+          isVerified: isVerifiedFlag,
+          status: status,
+        )) {
+          if (mounted) {
+            Navigator.of(context).pushNamedAndRemoveUntil(
+              AppRoutes.adminApproval,
+              (route) => false,
+            );
+          }
+          return false;
+        }
+
+        if (mounted) {
+          setState(() {
+            _isComplianceVerified = true;
+            if (data['name'] != null) {
+              _headerDriverName = data['name'].toString();
+            }
+            if (data['profile_picture'] != null) {
+              _headerAvatarUrl = data['profile_picture'].toString();
+            }
+          });
+        }
+        return true;
       }
     } catch (_) {}
 
-    if (!_isComplianceVerified && mounted) {
-      _openVerificationModal();
+    final cachedVerified =
+        await DriverVerificationGuard.isCachedUserVerified();
+    if (!cachedVerified) {
+      if (mounted) {
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          AppRoutes.adminApproval,
+          (route) => false,
+        );
+      }
+      return false;
     }
+
+    if (mounted) {
+      setState(() => _isComplianceVerified = true);
+    }
+    return true;
   }
 
   void _openVerificationModal() {

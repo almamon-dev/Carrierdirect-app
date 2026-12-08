@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:http/http.dart' as http;
 
+import '../../../../app/config/app_config.dart';
 import '../../../../core/constants/api_constants.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/storage/secure_storage.dart';
@@ -209,7 +210,6 @@ class _ShipmentDetailsScreenState extends State<ShipmentDetailsScreen>
               headers: {
                 'Content-Type': 'application/json',
                 'Accept': 'application/json',
-                'ngrok-skip-browser-warning': 'true',
                 'Authorization': 'Bearer $token',
               },
             )
@@ -417,7 +417,6 @@ class _ShipmentDetailsScreenState extends State<ShipmentDetailsScreen>
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
-          'ngrok-skip-browser-warning': 'true',
           'Authorization': 'Bearer $token',
         },
         body: jsonEncode(payload),
@@ -745,7 +744,6 @@ class _ShipmentDetailsScreenState extends State<ShipmentDetailsScreen>
               headers: {
                 'Content-Type': 'application/json',
                 'Accept': 'application/json',
-                'ngrok-skip-browser-warning': 'true',
                 'Authorization': 'Bearer $token',
               },
               body: jsonEncode({
@@ -787,7 +785,7 @@ class _ShipmentDetailsScreenState extends State<ShipmentDetailsScreen>
           }
           return true;
         } else {
-          debugPrint('Status update error: ${res.statusCode} ${res.body}');
+          AppConfig.debugLog('Status update error: ${res.statusCode}');
           if (mounted) {
             String errorMsg = 'Failed to update (${res.statusCode})';
             try {
@@ -807,7 +805,7 @@ class _ShipmentDetailsScreenState extends State<ShipmentDetailsScreen>
         return false;
       }
     } catch (e) {
-      debugPrint('Status update exception: $e');
+      AppConfig.debugLog('Status update exception: $e');
       if (mounted) {
         AppToast.error(context, 'Network timeout updating status');
       }

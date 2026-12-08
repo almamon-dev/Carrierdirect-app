@@ -1,8 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../../../../app/config/app_config.dart';
 import '../../../../core/constants/api_constants.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/storage/local_storage.dart';
@@ -11,6 +16,7 @@ import '../../../../services/notification_service.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../../shared/utils/file_upload_helper.dart';
 import '../../../../shared/utils/logout_helper.dart';
+import '../../../auth/presentation/screens/terms_conditions_screen.dart';
 import '../../../onboarding/presentation/widgets/document_verification_modal.dart';
 import '../../../settings/presentation/screens/settings_screen.dart';
 import '../widgets/dispatch_support_modal.dart';
@@ -48,6 +54,15 @@ class _ProfileScreenState extends State<ProfileScreen>
   String _emailAddress = '';
   String _physicalAddress = '';
   String? _profilePictureUrl;
+  String? _cdlNumber;
+  String? _dotMedNumber;
+  String? _insuranceNumber;
+  String? _emergencyContact;
+
+  // Backend-fetched documents state
+  bool _isLoadingDocuments = true;
+  String? _documentsError;
+  List<Map<String, dynamic>> _documentsList = [];
 
   @override
   void initState() {
@@ -79,10 +94,23 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   Future<void> _loadProfileData() async {
+    if (mounted) {
+      setState(() {
+        _isLoadingDocuments = true;
+        _documentsError = null;
+      });
+    }
     try {
       final token = await _getAuthToken();
       if (token == null) {
-        if (mounted) setState(() => _isLoading = false);
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _isLoadingDocuments = false;
+            _documentsList = [];
+            _documentsError = 'Please sign in to load your documents.';
+          });
+        }
         return;
       }
 
@@ -95,41 +123,45 @@ class _ProfileScreenState extends State<ProfileScreen>
             headers: {
               'Accept': 'application/json',
               'Authorization': 'Bearer $token',
-              'ngrok-skip-browser-warning': 'true',
             },
           )
           .timeout(const Duration(seconds: 8));
 
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body);
-        final data = body['data'] as Map<String, dynamic>? ?? {};
+        Map<String, dynamic> asMap(dynamic v) =>
+            v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{};
+        final data = asMap(body is Map ? body['data'] : null);
+        final userMap = asMap(data['user']);
 
         final name =
             data['name']?.toString() ?? data['full_name']?.toString() ?? '';
         final email = data['email']?.toString() ?? '';
+        final details = asMap(data['driver_details']);
+        final creds = asMap(data['credentials']);
+        final personal = asMap(data['personal']);
+        final verification = asMap(data['verification']);
         final phone =
             (data['phone'] ??
                     data['phone_number'] ??
                     data['mobile'] ??
-                    data['user']?['phone'] ??
-                    data['user']?['phone_number'] ??
-                    (data['personal'] as Map<String, dynamic>?)?['phone'] ??
-                    (data['personal']
-                        as Map<String, dynamic>?)?['phone_number'] ??
-                    (data['driver_details']
-                        as Map<String, dynamic>?)?['phone'] ??
-                    (data['driver_details']
-                        as Map<String, dynamic>?)?['phone_number'])
+                    userMap['phone'] ??
+                    userMap['phone_number'] ??
+                    personal['phone'] ??
+                    personal['phone_number'] ??
+                    details['phone'] ??
+                    details['phone_number'])
                 ?.toString() ??
             '';
         final profilePic = data['profile_picture']?.toString();
         final role = data['role_name']?.toString() ?? 'Commercial Driver';
-
-        final details = data['driver_details'] as Map<String, dynamic>? ?? {};
-        final creds = data['credentials'] as Map<String, dynamic>? ?? {};
-        final personal = data['personal'] as Map<String, dynamic>? ?? {};
-        final verification =
-            data['verification'] as Map<String, dynamic>? ?? {};
+        final ratingRaw =
+            data['rating'] ??
+            data['average_rating'] ??
+            details['rating'] ??
+            details['average_rating'] ??
+            userMap['rating'];
+        final ratingValue = double.tryParse(ratingRaw?.toString() ?? '');
 
         final loc =
             details['current_location']?.toString() ??
@@ -137,9 +169,18 @@ class _ProfileScreenState extends State<ProfileScreen>
             personal['address']?.toString() ??
             '';
 
-        final status = verification['status']?.toString() ?? 'pending_setup';
+        final status =
+            (verification['status'] ?? data['verification_status'] ?? '')
+                .toString();
         final osPushGranted = await NotificationService().checkPermission();
         final serverPush = data['push_notifications_enabled'] != false;
+
+        final fetchedDocs = _parseDocumentsFromProfile(
+          data: data,
+          details: details,
+          creds: creds,
+          verificationStatus: status,
+        );
 
         if (mounted) {
           setState(() {
@@ -148,56 +189,231 @@ class _ProfileScreenState extends State<ProfileScreen>
             if (phone.isNotEmpty) _phoneNumber = _cleanPhoneNumber(phone);
             if (loc.isNotEmpty) _physicalAddress = loc;
             if (role.isNotEmpty) _driverRole = role;
+            _rating = (ratingValue != null && ratingValue > 0)
+                ? ratingValue.toStringAsFixed(ratingValue % 1 == 0 ? 1 : 2)
+                : 'New';
+            _cdlNumber =
+                (creds['license_number'] ?? details['license_number'])
+                    ?.toString();
+            _dotMedNumber =
+                (creds['medical_card_number'] ??
+                        details['medical_card_number'])
+                    ?.toString();
+            _insuranceNumber =
+                (creds['insurance_number'] ?? details['insurance_number'])
+                    ?.toString();
+            _emergencyContact =
+                (details['emergency_contact'] ??
+                        personal['emergency_contact'] ??
+                        data['emergency_contact'])
+                    ?.toString();
             _pushNotifications = serverPush && osPushGranted;
             if (profilePic != null && profilePic.isNotEmpty) {
               _profilePictureUrl = profilePic;
             }
-
-            final licenseDoc =
-                details['license_document'] ?? creds['license_document'];
-            final medDoc =
-                details['medical_card_document'] ??
-                creds['medical_card_document'];
-            final insDoc =
-                details['insurance_document'] ?? creds['insurance_document'];
-
-            if (_documentsList.isNotEmpty) {
-              final isLicenseVerified = (status == 'verified');
-              final isLicenseUploaded =
-                  (licenseDoc != null && licenseDoc.toString().isNotEmpty);
-              _documentsList[0]['isVerified'] = isLicenseVerified;
-              _documentsList[0]['status'] = isLicenseVerified
-                  ? 'Verified'
-                  : (isLicenseUploaded ? 'Under Review' : 'Pending');
-            }
-            if (_documentsList.length > 1) {
-              final isMedVerified = (status == 'verified' && medDoc != null);
-              final isMedUploaded =
-                  (medDoc != null && medDoc.toString().isNotEmpty);
-              _documentsList[1]['isVerified'] = isMedVerified;
-              _documentsList[1]['status'] = isMedVerified
-                  ? 'Verified'
-                  : (isMedUploaded ? 'Under Review' : 'Pending');
-            }
-            if (_documentsList.length > 2) {
-              final isInsVerified = (status == 'verified' && insDoc != null);
-              final isInsUploaded =
-                  (insDoc != null && insDoc.toString().isNotEmpty);
-              _documentsList[2]['isVerified'] = isInsVerified;
-              _documentsList[2]['status'] = isInsVerified
-                  ? 'Verified'
-                  : (isInsUploaded ? 'Under Review' : 'Pending');
-            }
+            _documentsList = fetchedDocs;
+            _isLoadingDocuments = false;
+            _documentsError = null;
             _isLoading = false;
           });
         }
       } else {
-        if (mounted) setState(() => _isLoading = false);
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _isLoadingDocuments = false;
+            _documentsList = [];
+            _documentsError =
+                'Failed to load documents (HTTP ${res.statusCode}).';
+          });
+        }
+      }
+    } on TimeoutException {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingDocuments = false;
+          _documentsList = [];
+          _documentsError = 'Request timed out while loading documents.';
+        });
+      }
+    } on SocketException {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingDocuments = false;
+          _documentsList = [];
+          _documentsError = 'No internet connection. Please check your network.';
+        });
       }
     } catch (e) {
-      debugPrint('Error loading profile in ProfileScreen: $e');
-      if (mounted) setState(() => _isLoading = false);
+      AppConfig.debugLog('Error loading profile in ProfileScreen: $e');
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingDocuments = false;
+          _documentsList = [];
+          _documentsError = 'Unable to load documents. Please try again.';
+        });
+      }
     }
+  }
+
+  List<Map<String, dynamic>> _parseDocumentsFromProfile({
+    required Map<String, dynamic> data,
+    required Map<String, dynamic> details,
+    required Map<String, dynamic> creds,
+    required String verificationStatus,
+  }) {
+    final bool isAccountVerified = verificationStatus == 'verified';
+
+    if (data['documents'] is List) {
+      final rawDocs = data['documents'] as List<dynamic>;
+      final List<Map<String, dynamic>> parsed = [];
+      for (final item in rawDocs) {
+        if (item is! Map) continue;
+        final docMap = Map<String, dynamic>.from(item);
+        final docStatus =
+            (docMap['status'] ?? (isAccountVerified ? 'Verified' : 'Uploaded'))
+                .toString();
+        final url =
+            (docMap['url'] ?? docMap['file_url'] ?? docMap['path'] ?? '')
+                .toString()
+                .trim();
+        final backUrl =
+            (docMap['back_url'] ?? docMap['back_file_url'] ?? '')
+                .toString()
+                .trim();
+        parsed.add({
+          'title': (docMap['title'] ?? docMap['name'] ?? 'Document')
+              .toString(),
+          'fullTitle':
+              (docMap['full_title'] ??
+                      docMap['title'] ??
+                      docMap['name'] ??
+                      'Driver Document')
+                  .toString(),
+          'icon': Icons.description_outlined,
+          'iconBg': const Color(0xFFEFF6FF),
+          'iconBorder': const Color(0xFFBFDBFE),
+          'iconColor': const Color(0xFF2563EB),
+          'isVerified': docStatus.toLowerCase() == 'verified',
+          'status': docStatus,
+          'number': (docMap['number'] ?? docMap['document_number'] ?? '')
+              .toString(),
+          'expiry': (docMap['expiry'] ?? docMap['expires_at'] ?? 'N/A')
+              .toString(),
+          'hasFrontBack': backUrl.isNotEmpty,
+          'url': url,
+          'backUrl': backUrl,
+        });
+      }
+      return parsed;
+    }
+
+    final List<Map<String, dynamic>> docs = [];
+
+    final licenseUrl =
+        (creds['license_front'] ??
+                creds['license_document'] ??
+                details['license_document'] ??
+                '')
+            .toString()
+            .trim();
+    final licenseBackUrl =
+        (creds['license_back'] ??
+                creds['license_back_document'] ??
+                details['license_back_document'] ??
+                '')
+            .toString()
+            .trim();
+    if (licenseUrl.isNotEmpty) {
+      docs.add({
+        'title': 'Driver License',
+        'fullTitle': 'Commercial Driver License',
+        'icon': Icons.credit_card_outlined,
+        'iconBg': const Color(0xFFEFF6FF),
+        'iconBorder': const Color(0xFFBFDBFE),
+        'iconColor': const Color(0xFF2563EB),
+        'isVerified': isAccountVerified,
+        'status': isAccountVerified ? 'Verified' : 'Under Review',
+        'number':
+            (creds['license_number'] ?? details['license_number'] ?? '')
+                .toString(),
+        'expiry':
+            (creds['license_expiry'] ?? details['license_expiry'] ?? 'On file')
+                .toString(),
+        'hasFrontBack': licenseBackUrl.isNotEmpty,
+        'url': licenseUrl,
+        'backUrl': licenseBackUrl,
+      });
+    }
+
+    final medUrl =
+        (creds['medical_card'] ??
+                creds['medical_card_document'] ??
+                details['medical_card_document'] ??
+                '')
+            .toString()
+            .trim();
+    if (medUrl.isNotEmpty) {
+      docs.add({
+        'title': 'Medical Certificate',
+        'fullTitle': 'DOT Medical Examiner Certificate',
+        'icon': Icons.article_outlined,
+        'iconBg': const Color(0xFFECFDF5),
+        'iconBorder': const Color(0xFFA7F3D0),
+        'iconColor': const Color(0xFF059669),
+        'isVerified': isAccountVerified,
+        'status': isAccountVerified ? 'Verified' : 'Under Review',
+        'number':
+            (creds['medical_card_number'] ??
+                    details['medical_card_number'] ??
+                    '')
+                .toString(),
+        'expiry':
+            (creds['medical_card_expiry'] ??
+                    details['medical_card_expiry'] ??
+                    'On file')
+                .toString(),
+        'hasFrontBack': false,
+        'url': medUrl,
+        'backUrl': '',
+      });
+    }
+
+    final insUrl =
+        (creds['insurance'] ??
+                creds['insurance_document'] ??
+                details['insurance_document'] ??
+                '')
+            .toString()
+            .trim();
+    if (insUrl.isNotEmpty) {
+      docs.add({
+        'title': 'Fleet Insurance',
+        'fullTitle': 'Commercial Fleet Insurance',
+        'icon': Icons.shield_outlined,
+        'iconBg': const Color(0xFFF5F3FF),
+        'iconBorder': const Color(0xFFDDD6FE),
+        'iconColor': const Color(0xFF7C3AED),
+        'isVerified': isAccountVerified,
+        'status': isAccountVerified ? 'Verified' : 'Under Review',
+        'number':
+            (creds['insurance_number'] ?? details['insurance_number'] ?? '')
+                .toString(),
+        'expiry':
+            (creds['insurance_expiry'] ??
+                    details['insurance_expiry'] ??
+                    'On file')
+                .toString(),
+        'hasFrontBack': false,
+        'url': insUrl,
+        'backUrl': '',
+      });
+    }
+
+    return docs;
   }
 
   // Clean country code from phone number so it displays purely as a local phone number (e.g. 017xxxxxxxx or 555xxxxxxx)
@@ -276,7 +492,9 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   // Stats
   final String _totalTrips = '248';
-  final String _rating = '4.95';
+  // Driver rating from backend profile (`rating` / `average_rating`).
+  // Shows 'New' until the backend returns a real rating.
+  String _rating = 'New';
   final String _yearsExp = '1.2+';
   final String _completionRate = '100%';
 
@@ -299,48 +517,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   static const Color successGreenLight = Color(0xFFECFDF5);
   static const Color successGreenBorder = Color(0xFFA7F3D0);
 
-  // Exactly the 3 documents from user screenshot
-  final List<Map<String, dynamic>> _documentsList = [
-    {
-      'title': 'Driver License',
-      'fullTitle': 'Commercial Driver License',
-      'icon': Icons.credit_card_outlined,
-      'iconBg': const Color(0xFFEFF6FF),
-      'iconBorder': const Color(0xFFBFDBFE),
-      'iconColor': const Color(0xFF2563EB),
-      'isVerified': true,
-      'status': 'Verified',
-      'number': 'TX-CDL-89420-A',
-      'expiry': 'Oct 2028',
-      'hasFrontBack': true,
-    },
-    {
-      'title': 'Medical Certificate',
-      'fullTitle': 'DOT Medical Examiner Certificate',
-      'icon': Icons.article_outlined,
-      'iconBg': const Color(0xFFECFDF5),
-      'iconBorder': const Color(0xFFA7F3D0),
-      'iconColor': const Color(0xFF059669),
-      'isVerified': false,
-      'status': 'Pending',
-      'number': 'DOT-MED-Pending',
-      'expiry': 'Pending Upload',
-      'hasFrontBack': false,
-    },
-    {
-      'title': 'Fleet Insurance',
-      'fullTitle': 'Commercial Fleet Insurance',
-      'icon': Icons.shield_outlined,
-      'iconBg': const Color(0xFFF5F3FF),
-      'iconBorder': const Color(0xFFDDD6FE),
-      'iconColor': const Color(0xFF7C3AED),
-      'isVerified': false,
-      'status': 'Pending',
-      'number': 'INS-COI-Pending',
-      'expiry': 'Pending Upload',
-      'hasFrontBack': false,
-    },
-  ];
+  // Backend-fetched documents list is populated in _loadProfileData().
 
   void _openDocumentSidePreview({required String title, required String side}) {
     showModalBottomSheet(
@@ -535,7 +712,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                           Text(
                             doc['isVerified'] == true
                                 ? 'Document Verified'
-                                : 'Pending Upload',
+                                : (doc['status']?.toString() ?? 'Pending'),
                             style: TextStyle(
                               fontSize: 12,
                               color: doc['isVerified'] == true
@@ -552,19 +729,35 @@ class _ProfileScreenState extends State<ProfileScreen>
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: successGreenLight,
+                        color: doc['isVerified'] == true
+                            ? successGreenLight
+                            : const Color(0xFFFFFBEB),
                         borderRadius: BorderRadius.circular(4.0),
-                        border: Border.all(color: successGreenBorder),
+                        border: Border.all(
+                          color: doc['isVerified'] == true
+                              ? successGreenBorder
+                              : const Color(0xFFFDE68A),
+                        ),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.check, size: 12, color: successGreen),
-                          SizedBox(width: 4),
+                          Icon(
+                            doc['isVerified'] == true
+                                ? Icons.check
+                                : Icons.access_time_rounded,
+                            size: 12,
+                            color: doc['isVerified'] == true
+                                ? successGreen
+                                : const Color(0xFFD97706),
+                          ),
+                          const SizedBox(width: 4),
                           Text(
-                            'Verified',
+                            (doc['status'] ?? 'Pending').toString(),
                             style: TextStyle(
-                              color: successGreen,
+                              color: doc['isVerified'] == true
+                                  ? successGreen
+                                  : const Color(0xFFD97706),
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
                             ),
@@ -586,12 +779,12 @@ class _ProfileScreenState extends State<ProfileScreen>
                     children: [
                       _buildModalInfoRow(
                         'Document Status',
-                        'Active & Verified (Compliant)',
+                        (doc['status'] ?? 'Pending').toString(),
                       ),
                       const Divider(height: 16, color: slate200),
                       _buildModalInfoRow(
                         'Expiration / Validity',
-                        doc['expiry'] as String,
+                        (doc['expiry'] ?? 'N/A').toString(),
                       ),
                       const Divider(height: 16, color: slate200),
                       _buildModalInfoRow(
@@ -604,6 +797,27 @@ class _ProfileScreenState extends State<ProfileScreen>
                 const SizedBox(height: 20),
                 Row(
                   children: [
+                    if ((doc['url'] ?? '').toString().trim().isNotEmpty) ...[
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _downloadAndOpenDocument(doc);
+                          },
+                          icon: const Icon(Icons.download_rounded, size: 16),
+                          label: const Text('Download'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: successGreen,
+                            side: const BorderSide(color: successGreen),
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
                     Expanded(
                       child: OutlinedButton.icon(
                         onPressed: () {
@@ -617,7 +831,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                           );
                         },
                         icon: const Icon(Icons.file_upload_outlined, size: 16),
-                        label: const Text('Update Document'),
+                        label: const Text('Update'),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: primaryOrange,
                           side: const BorderSide(color: primaryOrange),
@@ -628,7 +842,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                         ),
                       ),
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: ElevatedButton(
                         onPressed: () => Navigator.pop(ctx),
@@ -1744,6 +1958,10 @@ class _ProfileScreenState extends State<ProfileScreen>
                         initialPhone: _cleanPhoneNumber(_phoneNumber),
                         initialEmail: _emailAddress,
                         initialAddress: _physicalAddress,
+                        initialCdlNumber: _cdlNumber,
+                        initialDotMedNumber: _dotMedNumber,
+                        initialInsuranceNumber: _insuranceNumber,
+                        initialEmergencyContact: _emergencyContact,
                       ),
                     ),
                   )
@@ -2056,6 +2274,10 @@ class _ProfileScreenState extends State<ProfileScreen>
                             initialPhone: _cleanPhoneNumber(_phoneNumber),
                             initialEmail: _emailAddress,
                             initialAddress: _physicalAddress,
+                            initialCdlNumber: _cdlNumber,
+                            initialDotMedNumber: _dotMedNumber,
+                            initialInsuranceNumber: _insuranceNumber,
+                            initialEmergencyContact: _emergencyContact,
                           ),
                         ),
                       )
@@ -2367,10 +2589,97 @@ class _ProfileScreenState extends State<ProfileScreen>
           ),
           const SizedBox(height: 14),
 
-          // Required App Documents: exactly the 3 documents from screenshot
-          ..._documentsList.map((doc) => _buildDocumentItem(doc)),
+          // Backend-fetched documents with loading, error, and empty states
+          _buildDocumentsStateList(isDetailed: false),
         ],
       ),
+    );
+  }
+
+  Widget _buildDocumentsStateList({required bool isDetailed}) {
+    if (_isLoadingDocuments) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: CircularProgressIndicator(
+            strokeWidth: 2.2,
+            color: primaryOrange,
+          ),
+        ),
+      );
+    }
+
+    if (_documentsError != null) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFEF2F2),
+          borderRadius: BorderRadius.circular(6.0),
+          border: Border.all(color: const Color(0xFFFECACA)),
+        ),
+        child: Column(
+          children: [
+            Text(
+              _documentsError!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12.5, color: Color(0xFFB91C1C)),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: _loadProfileData,
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('Retry'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: primaryOrange,
+                side: const BorderSide(color: primaryOrange),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_documentsList.isEmpty) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
+        decoration: BoxDecoration(
+          color: slate50,
+          borderRadius: BorderRadius.circular(6.0),
+          border: Border.all(color: slate200),
+        ),
+        child: const Column(
+          children: [
+            Icon(Icons.folder_open_outlined, size: 28, color: slate400),
+            SizedBox(height: 8),
+            Text(
+              'No documents uploaded yet',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: slate700,
+              ),
+            ),
+            SizedBox(height: 2),
+            Text(
+              'Upload your CDL, medical certificate, or insurance to verify.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11.5, color: slate500),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      children: _documentsList
+          .map(
+            (doc) => isDetailed
+                ? _buildScreenshotDocumentRow(doc)
+                : _buildDocumentItem(doc),
+          )
+          .toList(),
     );
   }
 
@@ -2541,7 +2850,6 @@ class _ProfileScreenState extends State<ProfileScreen>
                 'Accept': 'application/json',
                 'Content-Type': 'application/json',
                 'Authorization': 'Bearer $token',
-                'ngrok-skip-browser-warning': 'true',
               },
               body: jsonEncode({'push_notifications_enabled': enable}),
             )
@@ -2670,6 +2978,79 @@ class _ProfileScreenState extends State<ProfileScreen>
               ),
             ),
           ),
+          const SizedBox(height: 4),
+
+          // Terms & Conditions
+          InkWell(
+            onTap: () => TermsConditionsScreen.showModal(
+              context,
+              initialTabIndex: 0,
+            ),
+            borderRadius: BorderRadius.circular(6),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.gavel_rounded,
+                        size: 19,
+                        color: slate600,
+                      ),
+                      SizedBox(width: 12),
+                      Text(
+                        'Terms & Conditions',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: slate700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Icon(Icons.chevron_right_rounded, size: 18, color: slate400),
+                ],
+              ),
+            ),
+          ),
+
+          // Privacy Policy
+          InkWell(
+            onTap: () => TermsConditionsScreen.showModal(
+              context,
+              initialTabIndex: 1,
+            ),
+            borderRadius: BorderRadius.circular(6),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.privacy_tip_outlined,
+                        size: 19,
+                        color: slate600,
+                      ),
+                      SizedBox(width: 12),
+                      Text(
+                        'Privacy Policy',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: slate700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Icon(Icons.chevron_right_rounded, size: 18, color: slate400),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -2763,9 +3144,28 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   // =========================================================================
-  // 10. DEDICATED DOCUMENTS TAB VIEW (Matches User Screenshot)
+  // 10. DEDICATED DOCUMENTS TAB VIEW
   // =========================================================================
   Widget _buildFullDocumentsView() {
+    final int totalCount = _documentsList.length;
+    final int verifiedCount =
+        _documentsList.where((d) => d['isVerified'] == true).length;
+    final String bannerTitle = _isLoadingDocuments
+        ? 'Loading compliance documents...'
+        : (_documentsError != null
+              ? 'Unable to load compliance status'
+              : (totalCount == 0
+                    ? 'No compliance documents on file'
+                    : 'Driver Compliance Status: $verifiedCount/$totalCount Verified'));
+    final String bannerSubtitle = _isLoadingDocuments
+        ? 'Fetching your latest documents from server.'
+        : (_documentsError ??
+              (totalCount == 0
+                  ? 'Upload your required documents to start verification.'
+                  : (verifiedCount == totalCount
+                        ? 'All uploaded documents are verified and active.'
+                        : 'Some documents are still under review or pending verification.')));
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2777,30 +3177,30 @@ class _ProfileScreenState extends State<ProfileScreen>
             borderRadius: BorderRadius.circular(6.0),
             border: Border.all(color: const Color(0xFFBFDBFE)),
           ),
-          child: const Row(
+          child: Row(
             children: [
-              Icon(
+              const Icon(
                 Icons.verified_user_outlined,
                 color: Color(0xFF2563EB),
                 size: 24,
               ),
-              SizedBox(width: 12),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Driver Compliance Status: 1/3 Verified',
-                      style: TextStyle(
+                      bannerTitle,
+                      style: const TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w700,
                         color: slate900,
                       ),
                     ),
-                    SizedBox(height: 2),
+                    const SizedBox(height: 2),
                     Text(
-                      'CDL License is verified. DOT Medical & Fleet Insurance are pending upload.',
-                      style: TextStyle(fontSize: 11.5, color: slate600),
+                      bannerSubtitle,
+                      style: const TextStyle(fontSize: 11.5, color: slate600),
                     ),
                   ],
                 ),
@@ -2810,8 +3210,7 @@ class _ProfileScreenState extends State<ProfileScreen>
         ),
         const SizedBox(height: 16),
 
-        // List of the 3 required documents (exact layout of user's screenshot)
-        ..._documentsList.map((doc) => _buildScreenshotDocumentRow(doc)),
+        _buildDocumentsStateList(isDetailed: true),
 
         const SizedBox(height: 14),
         // Update / Upload Button
@@ -3019,17 +3418,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                   },
                 );
               } else if (action == 'download') {
-                if (isVerified) {
-                  AppToast.info(
-                    context,
-                    'Downloading ${doc['title']}...',
-                  );
-                } else {
-                  AppToast.info(
-                    context,
-                    'No document uploaded yet to download',
-                  );
-                }
+                _downloadAndOpenDocument(doc);
               }
             },
             itemBuilder: (context) => [
@@ -3137,5 +3526,191 @@ class _ProfileScreenState extends State<ProfileScreen>
         ],
       ),
     );
+  }
+
+  Future<void> _downloadAndOpenDocument(Map<String, dynamic> doc) async {
+    final rawUrl = (doc['url'] ?? '').toString().trim();
+    if (rawUrl.isEmpty) {
+      AppToast.info(context, 'No document file uploaded yet to download.');
+      return;
+    }
+
+    Uri? uri;
+    try {
+      final parsed = Uri.parse(rawUrl);
+      if (parsed.hasScheme && parsed.host.isNotEmpty) {
+        uri = parsed;
+      } else {
+        final baseUri = Uri.parse(ApiConstants.baseUrl);
+        uri = baseUri.resolve(rawUrl);
+      }
+    } catch (_) {
+      AppToast.error(context, 'Invalid document URL.');
+      return;
+    }
+
+    final progressNotifier = ValueNotifier<double?>(null);
+    BuildContext? dialogContext;
+
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        dialogContext = ctx;
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          content: ValueListenableBuilder<double?>(
+            valueListenable: progressNotifier,
+            builder: (_, progress, _) {
+              final percent = progress != null
+                  ? '${(progress * 100).clamp(0, 100).toStringAsFixed(0)}%'
+                  : 'Downloading...';
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  LinearProgressIndicator(
+                    value: progress,
+                    color: primaryOrange,
+                    backgroundColor: slate200,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'Downloading ${doc['title'] ?? 'document'} ($percent)',
+                    style: const TextStyle(fontSize: 13, color: slate900),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    final client = http.Client();
+    try {
+      final token = await _getAuthToken();
+      final request = http.Request('GET', uri);
+      if (token != null && token.isNotEmpty) {
+        request.headers['Authorization'] = 'Bearer $token';
+      }
+      request.headers['Accept'] = '*/*';
+
+      final streamed = await client
+          .send(request)
+          .timeout(const Duration(seconds: 30));
+
+      if (streamed.statusCode == 404) {
+        throw const HttpException('Document file not found on server (404).');
+      }
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        throw HttpException(
+          'Download failed with HTTP ${streamed.statusCode}.',
+        );
+      }
+
+      final totalBytes = streamed.contentLength;
+      final List<int> bytes = [];
+      int received = 0;
+
+      await for (final chunk in streamed.stream) {
+        bytes.addAll(chunk);
+        received += chunk.length;
+        if (totalBytes != null && totalBytes > 0) {
+          progressNotifier.value = received / totalBytes;
+        }
+      }
+
+      if (bytes.isEmpty) {
+        throw const HttpException('Downloaded file is empty.');
+      }
+
+      final docsDir = await getApplicationDocumentsDirectory();
+      final targetDir = Directory('${docsDir.path}/documents');
+      if (!await targetDir.exists()) {
+        await targetDir.create(recursive: true);
+      }
+
+      final ext = _resolveFileExtension(
+        uri,
+        streamed.headers['content-type'],
+      );
+      final safeBase = (doc['title'] ?? 'document')
+          .toString()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+      final file = File('${targetDir.path}/$safeBase$ext');
+      await file.writeAsBytes(bytes, flush: true);
+
+      if (dialogContext != null && dialogContext!.mounted) {
+        Navigator.of(dialogContext!).pop();
+        dialogContext = null;
+      }
+
+      final openResult = await OpenFilex.open(file.path);
+      if (!mounted) return;
+      if (openResult.type == ResultType.permissionDenied) {
+        AppToast.error(
+          context,
+          'Storage or file permission denied while opening document.',
+        );
+      } else if (openResult.type == ResultType.noAppToOpen) {
+        AppToast.info(
+          context,
+          'Saved to ${file.path}, but no app is available to open it.',
+        );
+      } else if (openResult.type == ResultType.fileNotFound) {
+        AppToast.error(context, 'Saved document file could not be found.');
+      } else if (openResult.type != ResultType.done) {
+        AppToast.error(
+          context,
+          'Failed to open document: ${openResult.message}',
+        );
+      }
+    } on SocketException {
+      if (mounted) {
+        AppToast.error(
+          context,
+          'No internet connection. Please check your network and try again.',
+        );
+      }
+    } on TimeoutException {
+      if (mounted) {
+        AppToast.error(context, 'Download timed out. Please try again.');
+      }
+    } on FileSystemException catch (e) {
+      if (mounted) {
+        AppToast.error(context, 'File storage error: ${e.message}');
+      }
+    } on HttpException catch (e) {
+      if (mounted) {
+        AppToast.error(context, e.message);
+      }
+    } catch (e) {
+      if (mounted) {
+        AppToast.error(context, 'Failed to download document: $e');
+      }
+    } finally {
+      client.close();
+      progressNotifier.dispose();
+      if (dialogContext != null && dialogContext!.mounted) {
+        Navigator.of(dialogContext!).pop();
+      }
+    }
+  }
+
+  String _resolveFileExtension(Uri uri, String? contentType) {
+    final path = uri.path.toLowerCase();
+    for (final ext in ['.pdf', '.png', '.jpg', '.jpeg', '.webp']) {
+      if (path.endsWith(ext)) return ext;
+    }
+    final ct = (contentType ?? '').toLowerCase();
+    if (ct.contains('pdf')) return '.pdf';
+    if (ct.contains('png')) return '.png';
+    if (ct.contains('jpeg') || ct.contains('jpg')) return '.jpg';
+    if (ct.contains('webp')) return '.webp';
+    return '.pdf';
   }
 }

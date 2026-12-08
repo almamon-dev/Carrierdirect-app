@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 
 import '../app/app.dart';
+import '../app/config/app_config.dart';
 import '../core/constants/api_constants.dart';
 import '../core/constants/app_constants.dart';
 import '../core/routes/app_routes.dart';
@@ -28,7 +29,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       await Firebase.initializeApp();
     }
   } catch (e) {
-    debugPrint('FCM background init skipped: $e');
+    AppConfig.debugLog('FCM background init skipped: $e');
   }
 }
 
@@ -111,7 +112,7 @@ class NotificationService {
         );
       }
     } catch (e) {
-      debugPrint('Local notifications init skipped: $e');
+      AppConfig.debugLog('Local notifications init skipped: $e');
     }
   }
 
@@ -171,35 +172,44 @@ class NotificationService {
       }
 
       _tokenRefreshSub?.cancel();
-      _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((
+      _tokenRefreshSub = FirebaseMessaging.instance.onRegistered.listen((
         token,
       ) {
         _cachedToken = token;
         unawaited(syncTokenWithBackend(token: token));
       });
+      unawaited(FirebaseMessaging.instance.register());
     } catch (e) {
       // Safe fallback when native google-services.json / GoogleService-Info.plist
       // has not been placed into android/app or ios/Runner yet.
       _firebaseAvailable = false;
-      debugPrint('Firebase messaging unavailable (native config missing?): $e');
+      AppConfig.debugLog(
+        'Firebase messaging unavailable (native config missing?): $e',
+      );
     }
   }
 
-  /// Fetch current FCM device token safely for Android & Apple APNs devices.
+  /// Fetch current FCM registration token safely for Android & Apple APNs devices.
   Future<String?> getDeviceToken() async {
     if (!_firebaseAvailable) return _cachedToken;
+    if (_cachedToken != null && _cachedToken!.isNotEmpty) {
+      return _cachedToken;
+    }
     try {
       if (!kIsWeb && (Platform.isIOS || Platform.isMacOS)) {
-        // Ensure APNs token negotiation is ready before asking FCM for token on Apple devices.
+        // Ensure APNs token negotiation is ready before registering with FCM on Apple devices.
         await FirebaseMessaging.instance.getAPNSToken();
       }
-      final token = await FirebaseMessaging.instance.getToken();
-      if (token != null && token.isNotEmpty) {
+      final nextTokenFuture = FirebaseMessaging.instance.onRegistered.first
+          .timeout(const Duration(seconds: 5));
+      await FirebaseMessaging.instance.register();
+      final token = await nextTokenFuture;
+      if (token.isNotEmpty) {
         _cachedToken = token;
       }
       return _cachedToken;
     } catch (e) {
-      debugPrint('Failed to get FCM device token: $e');
+      AppConfig.debugLog('Failed to get FCM device token: $e');
       return _cachedToken;
     }
   }
@@ -225,12 +235,11 @@ class NotificationService {
       final response = await http
           .post(
             uri,
-            headers: {
+            headers: AppConfig.withDevHeaders({
               'Content-Type': 'application/json',
               'Accept': 'application/json',
               'Authorization': 'Bearer $authToken',
-              'ngrok-skip-browser-warning': 'true',
-            },
+            }),
             body: jsonEncode({
               'device_token': deviceToken,
               'device_type': AppConfigService().clientPlatform,
@@ -241,7 +250,7 @@ class NotificationService {
 
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (e) {
-      debugPrint('FCM device token backend sync failed: $e');
+      AppConfig.debugLog('FCM device token backend sync failed: $e');
       return false;
     }
   }
@@ -332,7 +341,7 @@ class NotificationService {
         payload: payload != null ? jsonEncode(payload) : null,
       );
     } catch (e) {
-      debugPrint('Show local notification failed: $e');
+      AppConfig.debugLog('Show local notification failed: $e');
     }
   }
 

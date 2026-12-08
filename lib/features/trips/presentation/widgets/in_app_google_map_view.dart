@@ -712,6 +712,81 @@ class _InAppGoogleMapViewState extends State<InAppGoogleMapView> {
     });
   }
 
+  void _cycleMapType() {
+    setState(() {
+      switch (_currentMapType) {
+        case MapType.normal:
+          _currentMapType = MapType.satellite;
+          break;
+        case MapType.satellite:
+          _currentMapType = MapType.hybrid;
+          break;
+        case MapType.hybrid:
+        case MapType.terrain:
+        case MapType.none:
+          _currentMapType = MapType.normal;
+          break;
+      }
+    });
+  }
+
+  Future<void> _handleMyLocationPressed() async {
+    _userHasPannedMap = false;
+
+    final hasRouteBounds =
+        (_currentOrigin.latitude != 0.0 && _currentDestination.latitude != 0.0) ||
+        _getPrimaryRoutePoints().length >= 2;
+
+    if (hasRouteBounds) {
+      _fitCameraToRoute(force: true);
+      return;
+    }
+
+    bool granted = await LocationService().checkPermission();
+    if (!granted) {
+      granted = await LocationService().requestPermission();
+    }
+
+    if (!granted) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Location permission denied. Enable location access to center on your position.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    final loc = await LocationService().getCurrentLocation();
+    if (loc == null || !loc.isValid) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+            content: Text('Unable to determine current location.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    final target = LatLng(loc.latitude, loc.longitude);
+    if (mounted) {
+      setState(() {
+        _driverLocation = target;
+        _setupMarkersAndRoute();
+      });
+    }
+    _isProgrammaticCameraMove = true;
+    await _mapController?.animateCamera(
+      CameraUpdate.newCameraPosition(
+        CameraPosition(target: target, zoom: 15.5),
+      ),
+    );
+  }
+
   void _fitCameraToRoute({bool force = false}) {
     if (_mapController == null) return;
     if (!force && _userHasPannedMap) return;
@@ -887,30 +962,21 @@ class _InAppGoogleMapViewState extends State<InAppGoogleMapView> {
             top: 10,
             child: Column(
               children: [
-                // Layer toggle
+                // Layer toggle (cycles normal -> satellite -> hybrid)
                 _buildControlBtn(
                   icon: _currentMapType == MapType.normal
                       ? Icons.layers_rounded
                       : Icons.map_rounded,
-                  tooltip: 'Map style',
-                  onTap: () {
-                    setState(() {
-                      _currentMapType = _currentMapType == MapType.normal
-                          ? MapType.satellite
-                          : MapType.normal;
-                    });
-                  },
+                  tooltip: 'Map style (${_currentMapType.name})',
+                  onTap: _cycleMapType,
                 ),
                 const SizedBox(height: 5),
 
-                // Re-center full route
+                // Center on route bounds or user's current location
                 _buildControlBtn(
                   icon: Icons.my_location_rounded,
-                  tooltip: 'Center route',
-                  onTap: () {
-                    _userHasPannedMap = false;
-                    _fitCameraToRoute(force: true);
-                  },
+                  tooltip: 'Center route or location',
+                  onTap: _handleMyLocationPressed,
                 ),
                 const SizedBox(height: 5),
 
@@ -1057,15 +1123,17 @@ class _InAppGoogleMapViewState extends State<InAppGoogleMapView> {
               child: Column(
                 children: [
                   _buildControlBtn(
-                    icon: Icons.layers_rounded,
-                    onTap: () {},
-                    tooltip: 'Map style',
+                    icon: _currentMapType == MapType.normal
+                        ? Icons.layers_rounded
+                        : Icons.map_rounded,
+                    onTap: _cycleMapType,
+                    tooltip: 'Map style (${_currentMapType.name})',
                   ),
                   const SizedBox(height: 5),
                   _buildControlBtn(
                     icon: Icons.my_location_rounded,
-                    onTap: () {},
-                    tooltip: 'Center route',
+                    onTap: _handleMyLocationPressed,
+                    tooltip: 'Center route or location',
                   ),
                 ],
               ),

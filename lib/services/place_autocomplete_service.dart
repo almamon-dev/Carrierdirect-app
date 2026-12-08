@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../core/constants/api_constants.dart';
+import 'app_config_service.dart';
 
 class PlaceSuggestion {
   final String mainText;
@@ -29,9 +30,21 @@ class PlaceAutocompleteService {
   PlaceAutocompleteService._internal();
 
   /// Search places directly using Google Maps Places API (New)
+  Future<String> _ensureApiKey() async {
+    var apiKey = ApiConstants.googleMapsApiKey.trim();
+    if (apiKey.isEmpty) {
+      await AppConfigService().loadRemoteConfig();
+      apiKey = ApiConstants.googleMapsApiKey.trim();
+    }
+    return apiKey;
+  }
+
   Future<List<PlaceSuggestion>> searchPlaces(String query) async {
     final cleanQuery = query.trim();
     if (cleanQuery.isEmpty) return [];
+
+    final apiKey = await _ensureApiKey();
+    if (apiKey.isEmpty) return [];
 
     // 1. Direct call to Google Maps Places API (New)
     try {
@@ -43,7 +56,7 @@ class PlaceAutocompleteService {
             googleUrl,
             headers: {
               'Content-Type': 'application/json',
-              'X-Goog-Api-Key': ApiConstants.googleMapsApiKey,
+              'X-Goog-Api-Key': apiKey,
             },
             body: jsonEncode({'input': cleanQuery}),
           )
@@ -93,6 +106,8 @@ class PlaceAutocompleteService {
   /// Fetch exact coordinates for a selected Google Place
   Future<Map<String, double>?> getPlaceCoordinates(String placeId) async {
     if (placeId.isEmpty) return null;
+    final apiKey = await _ensureApiKey();
+    if (apiKey.isEmpty) return null;
     try {
       final url = Uri.parse('https://places.googleapis.com/v1/places/$placeId');
       final res = await http
@@ -100,7 +115,7 @@ class PlaceAutocompleteService {
             url,
             headers: {
               'Content-Type': 'application/json',
-              'X-Goog-Api-Key': ApiConstants.googleMapsApiKey,
+              'X-Goog-Api-Key': apiKey,
               'X-Goog-FieldMask': 'id,location,formattedAddress',
             },
           )
@@ -118,6 +133,47 @@ class PlaceAutocompleteService {
         }
       }
     } catch (_) {}
+    return null;
+  }
+
+  /// Reverse-geocode GPS coordinates into a human-readable address.
+  Future<String?> reverseGeocode(
+    double lat,
+    double lng, {
+    http.Client? client,
+  }) async {
+    final apiKey = await _ensureApiKey();
+    if (apiKey.isEmpty) return null;
+
+    final httpClient = client ?? http.Client();
+    final ownsClient = client == null;
+    try {
+      final uri = Uri.https('maps.googleapis.com', '/maps/api/geocode/json', {
+        'latlng': '$lat,$lng',
+        'key': apiKey,
+      });
+      final res = await httpClient.get(uri).timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        if (data is Map) {
+          final results = data['results'];
+          if (results is List && results.isNotEmpty) {
+            final first = results.first;
+            if (first is Map) {
+              final formatted = first['formatted_address']?.toString().trim();
+              if (formatted != null && formatted.isNotEmpty) {
+                return formatted;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      if (ownsClient) {
+        httpClient.close();
+      }
+    }
     return null;
   }
 }

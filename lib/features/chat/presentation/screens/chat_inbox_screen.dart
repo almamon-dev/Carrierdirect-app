@@ -41,7 +41,7 @@ class _ChatInboxScreenState extends State<ChatInboxScreen> {
   void initState() {
     super.initState();
     _loadInboxData();
-    _pollTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+    _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       _loadInboxData(silent: true);
     });
   }

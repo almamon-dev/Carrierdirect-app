@@ -9,6 +9,7 @@ import '../../../../core/storage/local_storage.dart';
 import '../../../../services/notification_service.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../../shared/utils/logout_helper.dart';
+import '../../../auth/presentation/screens/terms_conditions_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -921,6 +922,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                     ]),
+                    const SizedBox(height: 18),
+
+                    // Section 4: Legal & Privacy
+                    _buildSectionHeader(
+                      icon: Icons.policy_outlined,
+                      title: 'Legal & Privacy',
+                    ),
+                    _buildSettingsContainer([
+                      _buildLegalTile(
+                        icon: Icons.gavel_rounded,
+                        title: 'Terms & Conditions',
+                        subtitle: 'Terms of Service and driver compliance rules',
+                        onTap: () => TermsConditionsScreen.showModal(
+                          context,
+                          initialTabIndex: 0,
+                        ),
+                      ),
+                      const Divider(color: slate100, height: 1),
+                      _buildLegalTile(
+                        icon: Icons.privacy_tip_outlined,
+                        title: 'Privacy Policy',
+                        subtitle: 'How location, documents, and data are handled',
+                        onTap: () => TermsConditionsScreen.showModal(
+                          context,
+                          initialTabIndex: 1,
+                        ),
+                      ),
+                    ]),
                     const SizedBox(height: 24),
 
                     // App Version Info
@@ -951,6 +980,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLegalTile({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: slate100,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Icon(icon, size: 18, color: slate600),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: slate900,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: const TextStyle(color: slate500, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, size: 20, color: slate400),
           ],
         ),
       ),

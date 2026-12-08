@@ -1,3 +1,6 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
 abstract class ISecureStorage {
   Future<void> write(String key, String value);
   Future<String?> read(String key);
@@ -8,27 +11,32 @@ abstract class ISecureStorage {
 class SecureStorage implements ISecureStorage {
   static final SecureStorage _instance = SecureStorage._internal();
   factory SecureStorage() => _instance;
-  SecureStorage._internal();
+  SecureStorage._internal() : _storage = const FlutterSecureStorage();
 
-  final Map<String, String> _secureCache = {};
+  /// Creates an isolated instance for testing persistence across restarts.
+  @visibleForTesting
+  SecureStorage.testing({FlutterSecureStorage? storage})
+    : _storage = storage ?? const FlutterSecureStorage();
+
+  final FlutterSecureStorage _storage;
 
   @override
   Future<void> write(String key, String value) async {
-    _secureCache[key] = value;
+    await _storage.write(key: key, value: value);
   }
 
   @override
   Future<String?> read(String key) async {
-    return _secureCache[key];
+    return await _storage.read(key: key);
   }
 
   @override
   Future<void> delete(String key) async {
-    _secureCache.remove(key);
+    await _storage.delete(key: key);
   }
 
   @override
   Future<void> deleteAll() async {
-    _secureCache.clear();
+    await _storage.deleteAll();
   }
 }

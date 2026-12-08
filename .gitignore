@@ -46,3 +46,17 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local secrets, signing & debug symbols
+.env
+.env.*
+!.env.example
+android/local.properties
+android/key.properties
+android/**/*.jks
+android/**/*.keystore
+build/symbols/
+
+# Local iOS secrets
+ios/Flutter/Secrets.xcconfig
+ios/Runner/GoogleService-Info.plist

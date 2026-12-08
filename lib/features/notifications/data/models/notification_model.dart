@@ -4,7 +4,6 @@ enum NotificationCategory {
   loadAssignment,
   dockSecurity,
   trafficAlert,
-  paperworkBol,
   complianceSafety,
   chatMessage,
 }
@@ -69,18 +68,18 @@ class NotificationModel {
     } else if (type.contains('order') ||
         type.contains('load') ||
         type.contains('shipment') ||
-        type.contains('delivery')) {
+        type.contains('delivery') ||
+        type.contains('bol') ||
+        type.contains('paperwork')) {
       category = NotificationCategory.loadAssignment;
       priority = NotificationPriority.important;
       actionIcon = Icons.local_shipping_rounded;
       actionLabel = 'View Shipment';
-    } else if (type.contains('bol') ||
-        type.contains('paperwork') ||
-        type.contains('doc')) {
-      category = NotificationCategory.paperworkBol;
+    } else if (type.contains('doc')) {
+      category = NotificationCategory.complianceSafety;
       priority = NotificationPriority.normal;
-      actionIcon = Icons.description_rounded;
-      actionLabel = 'View BOL';
+      actionIcon = Icons.verified_user_rounded;
+      actionLabel = 'View Status';
     } else if (type.contains('dock') ||
         type.contains('bay') ||
         type.contains('security')) {

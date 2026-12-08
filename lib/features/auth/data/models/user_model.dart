@@ -11,6 +11,9 @@ class UserModel {
   final String? dutyStatus;
   final bool twoFactorEnabled;
   final bool requires2fa;
+  final bool requiresEmailOtp;
+  final String? maskedEmail;
+  final int resendCooldown;
   final String? token;
 
   const UserModel({
@@ -26,6 +29,9 @@ class UserModel {
     this.dutyStatus,
     this.twoFactorEnabled = false,
     this.requires2fa = false,
+    this.requiresEmailOtp = false,
+    this.maskedEmail,
+    this.resendCooldown = 60,
     this.token,
   });
 
@@ -33,6 +39,9 @@ class UserModel {
     Map<String, dynamic> json, {
     String? token,
     bool requires2fa = false,
+    bool requiresEmailOtp = false,
+    String? maskedEmail,
+    int resendCooldown = 60,
   }) {
     final driverProfile = json['driver_profile'] is Map
         ? json['driver_profile'] as Map<String, dynamic>
@@ -58,6 +67,10 @@ class UserModel {
           'offline',
       twoFactorEnabled: json['two_factor_enabled'] == true,
       requires2fa: requires2fa || json['requires_2fa'] == true,
+      requiresEmailOtp:
+          requiresEmailOtp || json['requires_email_otp'] == true,
+      maskedEmail: maskedEmail ?? json['masked_email']?.toString(),
+      resendCooldown: resendCooldown,
       token:
           token ??
           json['access_token']?.toString() ??

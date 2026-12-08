@@ -11,6 +11,8 @@ class ApiConstants {
 
   // Auth endpoints
   static const String login = '/auth/login';
+  static const String verifyLoginEmailOtp = '/auth/login/verify-otp';
+  static const String resendLoginEmailOtp = '/auth/login/resend-otp';
   static const String verify2faLogin = '/auth/2fa-verify';
   static const String authMe = '/auth/me';
   static const String forgotPassword = '/auth/forgot-password';

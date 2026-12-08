@@ -47,12 +47,20 @@ class _RouteOverviewScreenState extends State<RouteOverviewScreen>
   // Exact 5px card border radius requested by user
   static const double cardRadius = 5.0;
 
+  bool get _hasValidShipment {
+    final rawId = widget.shipment.id.trim();
+    final rawDbId = widget.shipment.dbId.trim();
+    return (rawId.isNotEmpty && rawId != '—') || rawDbId.isNotEmpty;
+  }
+
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
-    _initStats();
-    _loadRoute();
+    if (_hasValidShipment) {
+      _initStats();
+      _loadRoute();
+    }
   }
 
   void _initStats() {
@@ -158,7 +166,10 @@ class _RouteOverviewScreenState extends State<RouteOverviewScreen>
 
   String _getFormattedOrderId() {
     final rawId = widget.shipment.id.trim();
-    if (rawId.isEmpty || rawId == '—') return 'ORD-2026-10001';
+    if (rawId.isEmpty || rawId == '—') {
+      final rawDbId = widget.shipment.dbId.trim();
+      return rawDbId.isNotEmpty ? rawDbId : '';
+    }
     final clean = rawId.replaceAll('#', '').trim();
     if (clean.toUpperCase().startsWith('ORD-')) return clean;
     return 'ORD-$clean';
@@ -252,21 +263,60 @@ class _RouteOverviewScreenState extends State<RouteOverviewScreen>
         ),
       ),
       body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: TabBarView(
-                controller: _tabController,
+        child: !_hasValidShipment
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.route_outlined,
+                        size: 48,
+                        color: slateMuted,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Shipment Not Found',
+                        style: GoogleFonts.inter(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: slateDark,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'No valid shipment ID was provided for this route.',
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.inter(
+                          fontSize: 13,
+                          color: slateMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      OutlinedButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text('Go Back'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            : Column(
                 children: [
-                  _buildOverviewTab(),
-                  _buildRouteStopsTab(),
+                  Expanded(
+                    child: TabBarView(
+                      controller: _tabController,
+                      children: [
+                        _buildOverviewTab(),
+                        _buildRouteStopsTab(),
+                      ],
+                    ),
+                  ),
+                  // Bottom Sticky CTA: Start Navigation
+                  _buildBottomStartNavigationButton(),
                 ],
               ),
-            ),
-            // Bottom Sticky CTA: Start Navigation
-            _buildBottomStartNavigationButton(),
-          ],
-        ),
       ),
     );
   }

@@ -97,7 +97,6 @@ class _HandoverModalState extends State<HandoverModal> {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
           'Authorization': 'Bearer $token',
-          'ngrok-skip-browser-warning': 'true',
         },
         body: jsonEncode({
           'hub_location': hubLocation,
@@ -146,7 +145,6 @@ class _HandoverModalState extends State<HandoverModal> {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
           'Authorization': 'Bearer $token',
-          'ngrok-skip-browser-warning': 'true',
         },
       );
 

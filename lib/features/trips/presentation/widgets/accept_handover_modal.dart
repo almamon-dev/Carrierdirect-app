@@ -86,7 +86,6 @@ class _AcceptHandoverModalState extends State<AcceptHandoverModal> {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
           'Authorization': 'Bearer $token',
-          'ngrok-skip-browser-warning': 'true',
         },
         body: jsonEncode({
           'otp_code': code,

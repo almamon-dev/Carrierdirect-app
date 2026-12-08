@@ -4,13 +4,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import '../../../../app/config/app_config.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../../../core/constants/api_constants.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/routes/app_routes.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
 import '../../../../shared/utils/app_toast.dart';
-import '../../data/datasources/notifications_mock_data_source.dart';
 import '../../data/models/notification_model.dart';
 import 'notification_details_screen.dart';
 
@@ -64,7 +65,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
 
   void _startAutoRefresh() {
     _autoRefreshTimer?.cancel();
-    _autoRefreshTimer = Timer.periodic(const Duration(milliseconds: 3000), (_) {
+    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 20), (_) {
       if (mounted) {
         _loadNotifications(showLoading: false);
       }
@@ -88,13 +89,14 @@ class _NotificationsScreenState extends State<NotificationsScreen>
 
     try {
       final token = await _getAuthToken();
-      if (token == null) {
-        // Fallback to mock if not logged in
+      if (token == null || token.isEmpty) {
+        _autoRefreshTimer?.cancel();
         if (mounted) {
-          setState(() {
-            _notifications = NotificationsMockDataSource.getNotifications();
-            _isLoading = false;
-          });
+          setState(() => _isLoading = false);
+          Navigator.of(context).pushNamedAndRemoveUntil(
+            AppRoutes.login,
+            (route) => false,
+          );
         }
         return;
       }
@@ -108,7 +110,6 @@ class _NotificationsScreenState extends State<NotificationsScreen>
             headers: {
               'Accept': 'application/json',
               'Authorization': 'Bearer $token',
-              'ngrok-skip-browser-warning': 'true',
             },
           )
           .timeout(const Duration(seconds: 8));
@@ -134,7 +135,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
         return;
       }
     } catch (e) {
-      debugPrint('Error loading notifications: $e');
+      AppConfig.debugLog('Error loading notifications: $e');
     }
 
     if (mounted) {
@@ -188,7 +189,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
           )
           .timeout(const Duration(seconds: 6));
     } catch (e) {
-      debugPrint('Error deleting notification: $e');
+      AppConfig.debugLog('Error deleting notification: $e');
     }
   }
 
@@ -207,17 +208,12 @@ class _NotificationsScreenState extends State<NotificationsScreen>
             .where((n) => n.category == NotificationCategory.dockSecurity)
             .toList();
         break;
-      case 3: // Paperwork (BOL)
-        list = list
-            .where((n) => n.category == NotificationCategory.paperworkBol)
-            .toList();
-        break;
-      case 4: // Loads
+      case 3: // Loads
         list = list
             .where((n) => n.category == NotificationCategory.loadAssignment)
             .toList();
         break;
-      case 5: // Alerts
+      case 4: // Alerts
         list = list
             .where(
               (n) =>
@@ -266,8 +262,6 @@ class _NotificationsScreenState extends State<NotificationsScreen>
     switch (category) {
       case NotificationCategory.dockSecurity:
         return const Color(0xFFEA580C);
-      case NotificationCategory.paperworkBol:
-        return const Color(0xFF0284C7);
       case NotificationCategory.trafficAlert:
         return const Color(0xFFEF4444);
       case NotificationCategory.loadAssignment:
@@ -283,8 +277,6 @@ class _NotificationsScreenState extends State<NotificationsScreen>
     switch (category) {
       case NotificationCategory.dockSecurity:
         return Icons.warehouse_rounded;
-      case NotificationCategory.paperworkBol:
-        return Icons.description_rounded;
       case NotificationCategory.trafficAlert:
         return Icons.warning_amber_rounded;
       case NotificationCategory.loadAssignment:
@@ -300,8 +292,6 @@ class _NotificationsScreenState extends State<NotificationsScreen>
     switch (category) {
       case NotificationCategory.dockSecurity:
         return 'Dock & Bay';
-      case NotificationCategory.paperworkBol:
-        return 'Digital BOL';
       case NotificationCategory.trafficAlert:
         return 'Traffic Alert';
       case NotificationCategory.loadAssignment:
@@ -337,7 +327,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
           )
           .timeout(const Duration(seconds: 8));
     } catch (e) {
-      debugPrint('Error marking all notifications read: $e');
+      AppConfig.debugLog('Error marking all notifications read: $e');
     }
   }
 
@@ -593,21 +583,15 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                         ),
                         const SizedBox(width: 8),
                         _buildFilterPill(
-                          title: 'Paperwork',
+                          title: 'Loads',
                           isSelected: _selectedFilterIndex == 3,
                           onTap: () => setState(() => _selectedFilterIndex = 3),
                         ),
                         const SizedBox(width: 8),
                         _buildFilterPill(
-                          title: 'Loads',
+                          title: 'Alerts',
                           isSelected: _selectedFilterIndex == 4,
                           onTap: () => setState(() => _selectedFilterIndex = 4),
-                        ),
-                        const SizedBox(width: 8),
-                        _buildFilterPill(
-                          title: 'Alerts',
-                          isSelected: _selectedFilterIndex == 5,
-                          onTap: () => setState(() => _selectedFilterIndex = 5),
                         ),
                       ],
                     ),

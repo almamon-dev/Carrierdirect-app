@@ -10,6 +10,7 @@ import '../../features/profile/presentation/screens/profile_screen.dart';
 // Screen 1, 2, 3 Onboarding & Permissions (Matching User Mockup Image)
 import '../../features/onboarding/presentation/screens/admin_approval_screen.dart';
 import '../../features/onboarding/presentation/screens/location_success_screen.dart';
+import '../../features/onboarding/presentation/screens/onboarding_screen.dart';
 import '../../features/permissions/location_permission_screen.dart';
 import '../../features/permissions/notification_permission_screen.dart';
 import '../../features/splash/splash_screen.dart';
@@ -32,11 +33,14 @@ class RouteGenerator {
       case AppRoutes.splash:
         return MaterialPageRoute(builder: (_) => const SplashScreen());
 
-      // 2. Location Permission Screen (Screen 2: "Allow Location Access" from mockup)
-      case AppRoutes.locationPermission:
-      case AppRoutes.locationIntro:
+      // 2. Onboarding Screen (3-slide interactive feature walkthrough)
       case AppRoutes.onboarding:
       case AppRoutes.onboardingIntro:
+        return MaterialPageRoute(builder: (_) => const OnboardingScreen());
+
+      // 3. Location Permission Screen (Screen 2: "Allow Location Access" from mockup)
+      case AppRoutes.locationPermission:
+      case AppRoutes.locationIntro:
         return MaterialPageRoute(
           builder: (_) => const LocationPermissionScreen(),
         );
@@ -61,10 +65,10 @@ class RouteGenerator {
 
       // 6. Complete Profile Step & Dashboard
       case AppRoutes.dashboard:
-      case AppRoutes.profileSetup:
         return MaterialPageRoute(builder: (_) => const DashboardScreen());
 
-      // 6.1 Admin Approval Screen (Locked until admin verifies driver)
+      // 6.1 Admin Approval / Profile Setup Gate (Locked until admin verifies driver)
+      case AppRoutes.profileSetup:
       case AppRoutes.adminApproval:
         return MaterialPageRoute(builder: (_) => const AdminApprovalScreen());
 

@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../../core/routes/app_routes.dart';
+import '../../../../core/utils/driver_verification_guard.dart';
 import '../../../../core/utils/validators.dart';
 import '../../../../services/notification_service.dart';
 import '../../../../shared/utils/app_toast.dart';
@@ -47,14 +50,6 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void _fillDevCredentials() {
-    setState(() {
-      _emailController.text = 'balbrigganconnected@gmail.com';
-      _passwordController.text = 'password';
-      _rememberMe = true;
-    });
-  }
-
   void _handleLogin() async {
     if (!_formKey.currentState!.validate()) return;
 
@@ -69,6 +64,19 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if (!mounted) return;
       setState(() => _isLoading = false);
+
+      if (user.requiresEmailOtp && (user.token == null || user.token!.isEmpty)) {
+        final targetEmail = user.email.isNotEmpty
+            ? user.email
+            : _emailController.text.trim();
+        await _showEmailOtpVerificationSheet(
+          email: targetEmail,
+          maskedEmail: user.maskedEmail,
+          initialCooldown: user.resendCooldown,
+          authRepository: authRepository,
+        );
+        return;
+      }
 
       if (user.requires2fa && (user.token == null || user.token!.isEmpty)) {
         final targetEmail = user.email.isNotEmpty
@@ -104,16 +112,13 @@ class _LoginScreenState extends State<LoginScreen> {
     final isNotificationGranted = await NotificationService().checkPermission();
     if (!mounted) return;
 
-    final status = user.verificationStatus?.toLowerCase();
-    final isVerified =
-        user.isVerified || status == 'verified' || status == 'approved';
+    final isAdminVerified = DriverVerificationGuard.isAdminVerified(
+      isVerified: user.isVerified,
+      status: user.verificationStatus,
+    );
 
-    if (!isVerified) {
-      if (status == 'pending_setup') {
-        Navigator.of(context).pushReplacementNamed(AppRoutes.profileSetup);
-      } else {
-        Navigator.of(context).pushReplacementNamed(AppRoutes.adminApproval);
-      }
+    if (!isAdminVerified) {
+      Navigator.of(context).pushReplacementNamed(AppRoutes.adminApproval);
     } else if (isNotificationGranted) {
       NotificationService().syncTokenWithBackend();
       Navigator.of(context).pushReplacementNamed(AppRoutes.dashboard);
@@ -123,11 +128,291 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _showEmailOtpVerificationSheet({
+    required String email,
+    String? maskedEmail,
+    int initialCooldown = 60,
+    required AuthRepository authRepository,
+  }) async {
+    final digitControllers = List.generate(6, (_) => TextEditingController());
+    final digitFocusNodes = List.generate(6, (_) => FocusNode());
+    bool isVerifying = false;
+    bool isResending = false;
+    String? inlineError;
+    String? infoMessage;
+    int cooldown = initialCooldown;
+    Timer? timer;
+    bool timerStarted = false;
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            if (!timerStarted) {
+              timerStarted = true;
+              timer = Timer.periodic(const Duration(seconds: 1), (t) {
+                if (!ctx.mounted) {
+                  t.cancel();
+                  return;
+                }
+                if (cooldown > 0) {
+                  setSheetState(() => cooldown--);
+                } else {
+                  t.cancel();
+                }
+              });
+            }
+
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(ctx).viewInsets.bottom,
+              ),
+              child: Container(
+                decoration: const BoxDecoration(
+                  color: cardBg,
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+                ),
+                padding: const EdgeInsets.fromLTRB(22, 16, 22, 24),
+                child: SafeArea(
+                  top: false,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: borderCol,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      const Row(
+                        children: [
+                          Icon(
+                            Icons.mark_email_read_outlined,
+                            color: primaryOrange,
+                            size: 22,
+                          ),
+                          SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Verify Driver Login',
+                              style: TextStyle(
+                                color: textWhite,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Enter the 6-digit verification code sent to ${maskedEmail ?? email}. Confirming will sign out any previous active device.',
+                        style: const TextStyle(
+                          color: textMuted,
+                          fontSize: 12.5,
+                          height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      OtpDigitInputRow(
+                        controllers: digitControllers,
+                        focusNodes: digitFocusNodes,
+                      ),
+                      if (inlineError != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          inlineError!,
+                          style: const TextStyle(
+                            color: Color(0xFFEF4444),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                      if (infoMessage != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          infoMessage!,
+                          style: const TextStyle(
+                            color: Color(0xFF10B981),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text(
+                            'Expires in 5 minutes',
+                            style: TextStyle(color: textMuted, fontSize: 12),
+                          ),
+                          TextButton(
+                            onPressed: (cooldown > 0 || isResending)
+                                ? null
+                                : () async {
+                                    setSheetState(() {
+                                      isResending = true;
+                                      inlineError = null;
+                                      infoMessage = null;
+                                    });
+                                    try {
+                                      final nextCooldown = await authRepository
+                                          .resendLoginEmailOtp(email: email);
+                                      if (!ctx.mounted) return;
+                                      timer?.cancel();
+                                      setSheetState(() {
+                                        isResending = false;
+                                        cooldown = nextCooldown;
+                                        timerStarted = false;
+                                        infoMessage =
+                                            'A new 6-digit code was sent to your email.';
+                                      });
+                                    } catch (err) {
+                                      final msg = err.toString().replaceFirst(
+                                            RegExp(r'.*Exception:\s*'),
+                                            '',
+                                          );
+                                      if (!ctx.mounted) return;
+                                      setSheetState(() {
+                                        isResending = false;
+                                        inlineError = msg.isNotEmpty
+                                            ? msg
+                                            : 'Could not resend code.';
+                                      });
+                                    }
+                                  },
+                            child: Text(
+                              cooldown > 0
+                                  ? 'Resend in ${cooldown}s'
+                                  : (isResending ? 'Sending...' : 'Resend Code'),
+                              style: TextStyle(
+                                color: cooldown > 0 ? textMuted : primaryOrange,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      SizedBox(
+                        height: 48,
+                        child: ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: primaryOrange,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                          ),
+                          onPressed: isVerifying
+                              ? null
+                              : () async {
+                                  final code = digitControllers
+                                      .map((c) => c.text.trim())
+                                      .join();
+                                  if (code.length != 6) {
+                                    setSheetState(() {
+                                      inlineError =
+                                          'Please enter the 6-digit code.';
+                                    });
+                                    return;
+                                  }
+                                  setSheetState(() {
+                                    isVerifying = true;
+                                    inlineError = null;
+                                    infoMessage = null;
+                                  });
+                                  try {
+                                    final verifiedUser = await authRepository
+                                        .verifyLoginEmailOtp(
+                                          email: email,
+                                          code: code,
+                                        );
+                                    if (!ctx.mounted) return;
+                                    timer?.cancel();
+                                    Navigator.of(ctx).pop();
+                                    if (verifiedUser.requires2fa &&
+                                        (verifiedUser.token == null ||
+                                            verifiedUser.token!.isEmpty)) {
+                                      await _showTwoFactorVerificationSheet(
+                                        email,
+                                        authRepository,
+                                      );
+                                      return;
+                                    }
+                                    await _navigateAfterAuthenticated(
+                                      verifiedUser,
+                                    );
+                                  } catch (err) {
+                                    final msg = err.toString().replaceFirst(
+                                          RegExp(r'.*Exception:\s*'),
+                                          '',
+                                        );
+                                    if (!ctx.mounted) return;
+                                    setSheetState(() {
+                                      isVerifying = false;
+                                      inlineError = msg.isNotEmpty
+                                          ? msg
+                                          : 'Invalid verification code.';
+                                    });
+                                  }
+                                },
+                          child: isVerifying
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text(
+                                  'Verify & Sign In',
+                                  style: TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    ).whenComplete(() {
+      timer?.cancel();
+      for (final c in digitControllers) {
+        c.dispose();
+      }
+      for (final f in digitFocusNodes) {
+        f.dispose();
+      }
+    });
+  }
+
   Future<void> _showTwoFactorVerificationSheet(
     String email,
     AuthRepository authRepository,
   ) async {
-    final codeController = TextEditingController();
+    final digitControllers = List.generate(6, (_) => TextEditingController());
+    final digitFocusNodes = List.generate(6, (_) => FocusNode());
     bool isVerifying = false;
     String? inlineError;
 
@@ -194,26 +479,10 @@ class _LoginScreenState extends State<LoginScreen> {
                           height: 1.4,
                         ),
                       ),
-                      const SizedBox(height: 18),
-                      TextFormField(
-                        controller: codeController,
-                        autofocus: true,
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.digitsOnly,
-                          LengthLimitingTextInputFormatter(6),
-                        ],
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: textWhite,
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 8,
-                        ),
-                        decoration: _inputDecoration(
-                          hint: '000000',
-                          prefixIcon: Icons.pin_outlined,
-                        ),
+                      const SizedBox(height: 20),
+                      OtpDigitInputRow(
+                        controllers: digitControllers,
+                        focusNodes: digitFocusNodes,
                       ),
                       if (inlineError != null) ...[
                         const SizedBox(height: 8),
@@ -240,7 +509,9 @@ class _LoginScreenState extends State<LoginScreen> {
                           onPressed: isVerifying
                               ? null
                               : () async {
-                                  final code = codeController.text.trim();
+                                  final code = digitControllers
+                                      .map((c) => c.text.trim())
+                                      .join();
                                   if (code.length != 6) {
                                     setSheetState(() {
                                       inlineError =
@@ -302,7 +573,14 @@ class _LoginScreenState extends State<LoginScreen> {
           },
         );
       },
-    );
+    ).whenComplete(() {
+      for (final c in digitControllers) {
+        c.dispose();
+      }
+      for (final f in digitFocusNodes) {
+        f.dispose();
+      }
+    });
   }
 
   @override
@@ -396,7 +674,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       fontWeight: FontWeight.w500,
                     ),
                     decoration: _inputDecoration(
-                      hint: 'balbrigganconnected@gmail.com',
+                      hint: 'you@example.com',
                       prefixIcon: Icons.mail_outline_rounded,
                     ),
                     validator: Validators.validateEmail,
@@ -457,9 +735,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
                   const SizedBox(height: 14),
 
-                  // 5. Remember Me & Demo Fill Pill
+                  // 5. Remember Me
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    mainAxisAlignment: MainAxisAlignment.start,
                     children: [
                       GestureDetector(
                         onTap: () {
@@ -501,44 +779,6 @@ class _LoginScreenState extends State<LoginScreen> {
                               ),
                             ),
                           ],
-                        ),
-                      ),
-
-                      // Quick Demo Fill
-                      GestureDetector(
-                        onTap: _fillDevCredentials,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1E293B),
-                            borderRadius: BorderRadius.circular(5.0),
-                            border: Border.all(
-                              color: primaryOrange.withValues(alpha: 0.35),
-                              width: 1,
-                            ),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.bolt_rounded,
-                                size: 14,
-                                color: primaryOrange,
-                              ),
-                              SizedBox(width: 4),
-                              Text(
-                                'Demo Fill',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: primaryOrange,
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
                       ),
                     ],
@@ -750,6 +990,115 @@ class _LoginScreenState extends State<LoginScreen> {
         borderRadius: BorderRadius.circular(5.0), // rounded-[5px]
         borderSide: const BorderSide(color: Color(0xFFEF4444), width: 1.5),
       ),
+    );
+  }
+}
+
+/// Shared 6-digit Microsoft-style tall vertical OTP input row used across
+/// driver login email OTP and 2FA verification bottom sheets.
+@visibleForTesting
+class OtpDigitInputRow extends StatelessWidget {
+  final List<TextEditingController> controllers;
+  final List<FocusNode> focusNodes;
+
+  static const double boxHeight = 64.0;
+
+  const OtpDigitInputRow({
+    super.key,
+    required this.controllers,
+    required this.focusNodes,
+  });
+
+  void _handleDigitChanged(int index, String raw) {
+    final digits = raw.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 2 &&
+        (index == controllers.length - 1 ||
+            controllers[index + 1].text.isNotEmpty)) {
+      final typed = digits.substring(digits.length - 1);
+      controllers[index].value = TextEditingValue(
+        text: typed,
+        selection: const TextSelection.collapsed(offset: 1),
+      );
+      if (index < focusNodes.length - 1) {
+        focusNodes[index + 1].requestFocus();
+      }
+      return;
+    }
+
+    if (digits.length > 1) {
+      int cursor = index;
+      for (int i = 0; i < digits.length && cursor < controllers.length; i++) {
+        controllers[cursor].value = TextEditingValue(
+          text: digits[i],
+          selection: const TextSelection.collapsed(offset: 1),
+        );
+        cursor++;
+      }
+      if (cursor < focusNodes.length) {
+        focusNodes[cursor].requestFocus();
+      } else {
+        focusNodes.last.requestFocus();
+      }
+      return;
+    }
+
+    if (digits.isNotEmpty && index < focusNodes.length - 1) {
+      focusNodes[index + 1].requestFocus();
+    } else if (digits.isEmpty && index > 0) {
+      focusNodes[index - 1].requestFocus();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        for (int index = 0; index < controllers.length; index++) ...[
+          if (index > 0) const SizedBox(width: 8),
+          Expanded(
+            child: SizedBox(
+              height: boxHeight,
+              child: TextFormField(
+                controller: controllers[index],
+                focusNode: focusNodes[index],
+                autofocus: index == 0,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                textAlign: TextAlign.center,
+                textAlignVertical: TextAlignVertical.center,
+                cursorColor: _LoginScreenState.primaryOrange,
+                cursorHeight: 24,
+                style: const TextStyle(
+                  color: _LoginScreenState.textWhite,
+                  fontSize: 24,
+                  fontWeight: FontWeight.w700,
+                ),
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: const Color(0xFF0F172A),
+                  counterText: '',
+                  contentPadding: const EdgeInsets.symmetric(vertical: 16),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: const BorderSide(
+                      color: _LoginScreenState.borderCol,
+                      width: 1.4,
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: const BorderSide(
+                      color: _LoginScreenState.primaryOrange,
+                      width: 2.0,
+                    ),
+                  ),
+                ),
+                onChanged: (value) => _handleDigitChanged(index, value),
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

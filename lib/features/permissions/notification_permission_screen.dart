@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/routes/app_routes.dart';
+import '../../core/utils/driver_verification_guard.dart';
 import '../../services/notification_service.dart';
 
 /// Screen 3: Notification Permission (Stay Updated)
@@ -47,7 +48,8 @@ class _NotificationPermissionScreenState
     super.dispose();
   }
 
-  void _proceedToDashboard() {
+  Future<void> _proceedToDashboard() async {
+    final isVerified = await DriverVerificationGuard.isCachedUserVerified();
     if (!mounted) return;
     SystemChrome.setSystemUIOverlayStyle(
       const SystemUiOverlayStyle(
@@ -58,7 +60,9 @@ class _NotificationPermissionScreenState
         systemNavigationBarIconBrightness: Brightness.dark,
       ),
     );
-    Navigator.of(context).pushReplacementNamed(AppRoutes.dashboard);
+    Navigator.of(context).pushReplacementNamed(
+      isVerified ? AppRoutes.dashboard : AppRoutes.adminApproval,
+    );
   }
 
   void _handleEnableNotifications() async {

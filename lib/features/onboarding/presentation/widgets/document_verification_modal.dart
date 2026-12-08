@@ -8,7 +8,6 @@ import 'package:intl_phone_field/countries.dart';
 
 import '../../../../core/constants/api_constants.dart';
 import '../../../../core/constants/app_constants.dart';
-import '../../../../core/routes/app_routes.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
 import '../../../../services/location_service.dart';
@@ -18,10 +17,14 @@ import '../../../../shared/utils/file_upload_helper.dart';
 
 class DocumentVerificationModal extends StatefulWidget {
   final VoidCallback onVerificationComplete;
+  final Future<LocationData?> Function()? locationFetcher;
+  final Future<String?> Function(double lat, double lng)? reverseGeocoder;
 
   const DocumentVerificationModal({
     super.key,
     required this.onVerificationComplete,
+    this.locationFetcher,
+    this.reverseGeocoder,
   });
 
   static Future<void> show(
@@ -32,11 +35,112 @@ class DocumentVerificationModal extends StatefulWidget {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => DocumentVerificationModal(
         onVerificationComplete: onVerificationComplete,
       ),
     );
+  }
+
+  /// Formats array/JSON-array/string backend values cleanly for text inputs so
+  /// empty `[]` responses leave the field blank and show its placeholder.
+  @visibleForTesting
+  static String formatListOrText(dynamic raw) {
+    if (raw == null) return '';
+    if (raw is List) {
+      return raw
+          .map((e) => e?.toString().trim() ?? '')
+          .where((s) => s.isNotEmpty && s.toLowerCase() != 'null')
+          .join(', ');
+    }
+    final text = raw.toString().trim();
+    if (text.isEmpty || text == '[]' || text.toLowerCase() == 'null') {
+      return '';
+    }
+    if (text.startsWith('[') && text.endsWith(']')) {
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is List) {
+          return formatListOrText(decoded);
+        }
+      } catch (_) {}
+    }
+    return text;
+  }
+
+  /// Extracts the most specific backend error message from a submission response.
+  @visibleForTesting
+  static String parseSubmissionError(int statusCode, String responseBody) {
+    if (statusCode == 413) {
+      return 'Uploaded file is too large for the server. Please select a smaller photo or PDF.';
+    }
+    String errorMsg = 'Failed to submit profile (HTTP $statusCode)';
+    try {
+      final errBody = jsonDecode(responseBody);
+      if (errBody is Map) {
+        final errs = errBody['errors'];
+        if (errs is Map && errs.isNotEmpty) {
+          final firstVal = errs.values.first;
+          if (firstVal is List && firstVal.isNotEmpty) {
+            return firstVal.first.toString();
+          }
+          if (firstVal != null && firstVal.toString().trim().isNotEmpty) {
+            return firstVal.toString().trim();
+          }
+        }
+        if (errBody['message'] != null &&
+            errBody['message'].toString().trim().isNotEmpty) {
+          return errBody['message'].toString().trim();
+        }
+      }
+    } catch (_) {}
+    return errorMsg;
+  }
+
+  static const String _draftStorageKey = 'verification_modal_draft';
+
+  /// Returns true when Android killed the app mid-camera capture inside this
+  /// modal so the host screen can reopen the modal and recover the photo.
+  static Future<bool> hasPendingCameraRecovery() async {
+    try {
+      final raw = await LocalStorage().getString(_draftStorageKey);
+      if (raw == null || raw.isEmpty) return false;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final slot = decoded['pending_slot']?.toString().trim() ?? '';
+        return slot.isNotEmpty;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Resolves a driver's saved location across flat and nested profile payloads.
+  @visibleForTesting
+  static String extractCurrentLocation(Map<String, dynamic> data) {
+    final userMap = _DocumentVerificationModalState._asMap(data['user']);
+    final personalMap = _DocumentVerificationModalState._asMap(
+      data['personal'],
+    );
+    final details = _DocumentVerificationModalState._asMap(
+      data['driver_details'],
+    );
+    for (final candidate in [
+      data['current_location'],
+      details['current_location'],
+      personalMap['current_location'],
+      userMap['current_location'],
+      data['location'],
+      details['location'],
+      personalMap['location'],
+      data['address'],
+      personalMap['address'],
+      userMap['address'],
+    ]) {
+      final text = formatListOrText(candidate);
+      if (text.isNotEmpty) return text;
+    }
+    return '';
   }
 
   @override
@@ -82,12 +186,6 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
   Timer? _locationDebounceTimer;
 
   // --- Step 2: Driver Details ---
-  static const List<String> driverModeOptions = [
-    'Company Driver',
-    'Owner Operator',
-    'Independent Contractor',
-    'Fleet Driver',
-  ];
   String? _driverMode;
 
   static const List<String> licenseClassOptions = [
@@ -120,7 +218,8 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
   bool _isSubmitting = false;
 
   // Server profile & verification status
-  bool _isLoadingProfile = false;
+  bool _isLoadingProfile = true;
+  bool _hasExistingServerProfile = false;
   String? _serverVerificationStatus;
   String? _serverRejectionReason;
 
@@ -135,15 +234,175 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
   String? _fullNameError;
   String? _phoneError;
   String? _locationError;
-  String? _driverModeError;
   String? _licenseClassError;
   String? _experienceYearsError;
   String? _documentsError;
+  bool _locationEditedByUser = false;
 
   @override
   void initState() {
     super.initState();
-    _loadExistingProfileData();
+    _restoreDraftAndLoad();
+  }
+
+  Future<void> _restoreDraftAndLoad() async {
+    await _restoreDraftAndLostPhoto();
+    await _loadExistingProfileData();
+  }
+
+  Future<void> _saveDraft({String? pendingSlot}) async {
+    try {
+      final draft = <String, dynamic>{
+        'step': _currentStep,
+        'pending_slot': pendingSlot ?? '',
+        'full_name': _fullNameController.text,
+        'phone': _phoneController.text,
+        'country_code': _selectedCountry.code,
+        'location': _locationController.text,
+        'driver_mode': _driverMode,
+        'license_class': _licenseClass,
+        'experience_years': _experienceYears,
+        'endorsements': _endorsementsController.text,
+        'vehicle_types': _vehicleTypesController.text,
+        'avatar_path': _avatarFile?.path,
+        'avatar_name': _avatarFile?.name,
+        'license_front_path': _licenseFrontFile?.path,
+        'license_front_name': _licenseFrontFile?.name,
+        'license_back_path': _licenseBackFile?.path,
+        'license_back_name': _licenseBackFile?.name,
+        'medical_card_path': _medicalCardFile?.path,
+        'medical_card_name': _medicalCardFile?.name,
+        'insurance_path': _insuranceFile?.path,
+        'insurance_name': _insuranceFile?.name,
+      };
+      await LocalStorage().setString(
+        DocumentVerificationModal._draftStorageKey,
+        jsonEncode(draft),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearDraft() async {
+    try {
+      await LocalStorage().remove(DocumentVerificationModal._draftStorageKey);
+    } catch (_) {}
+  }
+
+  UploadedFileInfo? _restoreLocalFile(String? path, String? name) {
+    if (path == null || path.isEmpty) return null;
+    if (!File(path).existsSync()) return null;
+    final cleanName = (name != null && name.isNotEmpty)
+        ? name
+        : path.split('/').last;
+    return UploadedFileInfo(
+      name: cleanName,
+      path: path,
+      isImage: !cleanName.toLowerCase().endsWith('.pdf'),
+    );
+  }
+
+  Future<void> _restoreDraftAndLostPhoto() async {
+    try {
+      final raw = await LocalStorage().getString(
+        DocumentVerificationModal._draftStorageKey,
+      );
+      if (raw == null || raw.isEmpty) return;
+      final draft = _asMap(jsonDecode(raw));
+      if (draft.isEmpty) return;
+
+      final pendingSlot = draft['pending_slot']?.toString().trim() ?? '';
+      final recovered = pendingSlot.isNotEmpty
+          ? await FileUploadHelper.recoverLostImage()
+          : null;
+
+      if (!mounted) return;
+      setState(() {
+        final step = int.tryParse(draft['step']?.toString() ?? '');
+        if (step != null && step >= 1 && step <= 3) {
+          _currentStep = step;
+        }
+        final countryCode = draft['country_code']?.toString();
+        if (countryCode != null && countryCode.isNotEmpty) {
+          _selectedCountry = countries.firstWhere(
+            (c) => c.code == countryCode,
+            orElse: () => _selectedCountry,
+          );
+        }
+        final fullName = draft['full_name']?.toString() ?? '';
+        if (fullName.isNotEmpty) _fullNameController.text = fullName;
+        final phone = draft['phone']?.toString() ?? '';
+        if (phone.isNotEmpty) _phoneController.text = phone;
+        final loc = draft['location']?.toString() ?? '';
+        if (loc.isNotEmpty) {
+          _locationController.text = loc;
+          _locationEditedByUser = true;
+        }
+        _driverMode = draft['driver_mode']?.toString() ?? _driverMode;
+        _licenseClass = draft['license_class']?.toString() ?? _licenseClass;
+        _experienceYears =
+            draft['experience_years']?.toString() ?? _experienceYears;
+        final endorsements = draft['endorsements']?.toString() ?? '';
+        if (endorsements.isNotEmpty) {
+          _endorsementsController.text = endorsements;
+        }
+        final vehicles = draft['vehicle_types']?.toString() ?? '';
+        if (vehicles.isNotEmpty) {
+          _vehicleTypesController.text = vehicles;
+        }
+
+        _avatarFile = _restoreLocalFile(
+          draft['avatar_path']?.toString(),
+          draft['avatar_name']?.toString(),
+        );
+        _licenseFrontFile = _restoreLocalFile(
+          draft['license_front_path']?.toString(),
+          draft['license_front_name']?.toString(),
+        );
+        _licenseBackFile = _restoreLocalFile(
+          draft['license_back_path']?.toString(),
+          draft['license_back_name']?.toString(),
+        );
+        _medicalCardFile = _restoreLocalFile(
+          draft['medical_card_path']?.toString(),
+          draft['medical_card_name']?.toString(),
+        );
+        _insuranceFile = _restoreLocalFile(
+          draft['insurance_path']?.toString(),
+          draft['insurance_name']?.toString(),
+        );
+
+        if (recovered != null) {
+          switch (pendingSlot) {
+            case 'avatar':
+              _avatarFile = recovered;
+              break;
+            case 'license_front':
+              _licenseFrontFile = recovered;
+              break;
+            case 'license_back':
+              _licenseBackFile = recovered;
+              break;
+            case 'medical_card':
+              _medicalCardFile = recovered;
+              break;
+            case 'insurance':
+              _insuranceFile = recovered;
+              break;
+          }
+        }
+      });
+
+      if (pendingSlot.isNotEmpty) {
+        await _saveDraft(pendingSlot: '');
+        if (recovered != null && mounted) {
+          AppToast.success(
+            context,
+            'Photo restored cleanly.',
+            icon: Icons.check_circle_outline,
+          );
+        }
+      }
+    } catch (_) {}
   }
 
   Future<String?> _getAuthToken() async {
@@ -156,12 +415,158 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
     return null;
   }
 
+  static Map<String, dynamic> _asMap(dynamic value) {
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return const <String, dynamic>{};
+  }
+
+  static String formatListOrText(dynamic raw) =>
+      DocumentVerificationModal.formatListOrText(raw);
+
+  static String? _nullableText(dynamic raw) {
+    final s = DocumentVerificationModal.formatListOrText(raw);
+    return s.isEmpty ? null : s;
+  }
+
+  void _applyProfilePayload(
+    Map<String, dynamic> data, {
+    bool markServerProfile = false,
+  }) {
+    final userMap = _asMap(data['user']);
+    final personalMap = _asMap(data['personal']);
+    final details = _asMap(data['driver_details']);
+    final creds = _asMap(data['credentials']);
+
+    final name =
+        data['name']?.toString() ??
+        data['full_name']?.toString() ??
+        personalMap['name']?.toString() ??
+        userMap['name']?.toString() ??
+        '';
+    final phone =
+        (data['phone'] ??
+                data['phone_number'] ??
+                data['mobile'] ??
+                userMap['phone'] ??
+                userMap['phone_number'] ??
+                personalMap['phone'] ??
+                personalMap['phone_number'] ??
+                details['phone'] ??
+                details['phone_number'])
+            ?.toString() ??
+        '';
+    final location = DocumentVerificationModal.extractCurrentLocation(data);
+    final profilePic = _nullableText(data['profile_picture']);
+    final status = _nullableText(data['verification_status']);
+    final reason = _nullableText(data['rejection_reason']);
+
+    if (!mounted) return;
+    setState(() {
+      if (markServerProfile) {
+        _hasExistingServerProfile =
+            name.isNotEmpty || creds.isNotEmpty || details.isNotEmpty;
+      }
+      if (name.isNotEmpty && _fullNameController.text.isEmpty) {
+        _fullNameController.text = name;
+      }
+      if (phone.isNotEmpty &&
+          (_phoneController.text.isEmpty ||
+              _phoneController.text.startsWith('+') ||
+              _phoneController.text.startsWith('880'))) {
+        String cleaned = phone.trim();
+        if (cleaned.startsWith('+880') || cleaned.startsWith('880')) {
+          final bd = countries.firstWhere(
+            (c) => c.code == 'BD',
+            orElse: () => _selectedCountry,
+          );
+          _selectedCountry = bd;
+          cleaned = cleaned.replaceAll(RegExp(r'^\+?880'), '');
+          if (!cleaned.startsWith('0') && cleaned.length == 10) {
+            cleaned = '0$cleaned';
+          }
+        } else if (cleaned.startsWith('+1') ||
+            (cleaned.startsWith('1') && cleaned.length == 11)) {
+          final us = countries.firstWhere(
+            (c) => c.code == 'US',
+            orElse: () => _selectedCountry,
+          );
+          _selectedCountry = us;
+          cleaned = cleaned.replaceAll(RegExp(r'^\+?1'), '');
+        } else if (cleaned.startsWith('+')) {
+          cleaned = cleaned.replaceFirst(RegExp(r'^\+\d{1,4}\s*'), '');
+        }
+        _phoneController.text = cleaned.replaceAll(RegExp(r'[\s\-\(\)]'), '');
+      }
+      if (location.isNotEmpty &&
+          (!_locationEditedByUser || _locationController.text.trim().isEmpty)) {
+        _locationController.text = location;
+      }
+
+      if (profilePic != null) _existingAvatarUrl = profilePic;
+      if (status != null) _serverVerificationStatus = status;
+      if (reason != null) _serverRejectionReason = reason;
+
+      _existingLicenseFrontUrl =
+          _nullableText(creds['license_front']) ??
+          _nullableText(creds['license_document']) ??
+          _existingLicenseFrontUrl;
+      _existingLicenseBackUrl =
+          _nullableText(creds['license_back']) ??
+          _nullableText(creds['license_back_document']) ??
+          _existingLicenseBackUrl;
+      _existingMedicalCardUrl =
+          _nullableText(creds['medical_card']) ??
+          _nullableText(creds['medical_card_document']) ??
+          _existingMedicalCardUrl;
+      _existingInsuranceUrl =
+          _nullableText(creds['insurance']) ??
+          _nullableText(creds['insurance_document']) ??
+          _existingInsuranceUrl;
+
+      final mode = _nullableText(details['driver_mode']);
+      if (mode != null) {
+        _driverMode = mode;
+      }
+      final license = _nullableText(details['license_class']);
+      if (license != null && licenseClassOptions.contains(license)) {
+        _licenseClass = license;
+      }
+      final exp = _nullableText(details['experience_years']);
+      if (exp != null && experienceOptions.contains(exp)) {
+        _experienceYears = exp;
+      }
+      final endorsements = formatListOrText(details['endorsements']);
+      if (endorsements.isNotEmpty && _endorsementsController.text.isEmpty) {
+        _endorsementsController.text = endorsements;
+      }
+      final vehicles = formatListOrText(details['vehicle_types']);
+      if (vehicles.isNotEmpty && _vehicleTypesController.text.isEmpty) {
+        _vehicleTypesController.text = vehicles;
+      }
+    });
+  }
+
   Future<void> _loadExistingProfileData() async {
-    setState(() => _isLoadingProfile = true);
     try {
+      // Hydrate cached user/profile data first so saved fields like Current
+      // Location appear immediately even before the network response returns.
+      final rawCached = await LocalStorage().getString(
+        AppConstants.keyUserData,
+      );
+      if (rawCached != null && rawCached.isNotEmpty) {
+        try {
+          final decoded = _asMap(jsonDecode(rawCached));
+          final cachedData = _asMap(decoded['data']).isNotEmpty
+              ? _asMap(decoded['data'])
+              : decoded;
+          _applyProfilePayload(cachedData);
+        } catch (_) {}
+      }
+
       final token = await _getAuthToken();
       if (token == null || token.isEmpty) {
-        setState(() => _isLoadingProfile = false);
+        if (mounted) setState(() => _isLoadingProfile = false);
         return;
       }
 
@@ -179,113 +584,9 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
           .timeout(const Duration(seconds: 10));
 
       if (res.statusCode == 200) {
-        final body = jsonDecode(res.body);
-        final data = body['data'] as Map<String, dynamic>? ?? {};
-
-        final name =
-            data['name']?.toString() ?? data['full_name']?.toString() ?? '';
-        final phone =
-            (data['phone'] ??
-                    data['phone_number'] ??
-                    data['mobile'] ??
-                    data['user']?['phone'] ??
-                    data['user']?['phone_number'] ??
-                    (data['personal'] as Map<String, dynamic>?)?['phone'] ??
-                    (data['personal']
-                        as Map<String, dynamic>?)?['phone_number'] ??
-                    (data['driver_details']
-                        as Map<String, dynamic>?)?['phone'] ??
-                    (data['driver_details']
-                        as Map<String, dynamic>?)?['phone_number'])
-                ?.toString() ??
-            '';
-        final location = data['current_location']?.toString() ?? '';
-        final profilePic = data['profile_picture']?.toString();
-        final status = data['verification_status']?.toString();
-        final reason = data['rejection_reason']?.toString();
-
-        final details = data['driver_details'] as Map<String, dynamic>? ?? {};
-        final creds = data['credentials'] as Map<String, dynamic>? ?? {};
-
-        if (mounted) {
-          setState(() {
-            if (name.isNotEmpty && _fullNameController.text.isEmpty) {
-              _fullNameController.text = name;
-            }
-            if (phone.isNotEmpty &&
-                (_phoneController.text.isEmpty ||
-                    _phoneController.text.startsWith('+') ||
-                    _phoneController.text.startsWith('880'))) {
-              String cleaned = phone.trim();
-              if (cleaned.startsWith('+880') || cleaned.startsWith('880')) {
-                final bd = countries.firstWhere(
-                  (c) => c.code == 'BD',
-                  orElse: () => _selectedCountry,
-                );
-                _selectedCountry = bd;
-                cleaned = cleaned.replaceAll(RegExp(r'^\+?880'), '');
-                if (!cleaned.startsWith('0') && cleaned.length == 10) {
-                  cleaned = '0$cleaned';
-                }
-              } else if (cleaned.startsWith('+1') ||
-                  (cleaned.startsWith('1') && cleaned.length == 11)) {
-                final us = countries.firstWhere(
-                  (c) => c.code == 'US',
-                  orElse: () => _selectedCountry,
-                );
-                _selectedCountry = us;
-                cleaned = cleaned.replaceAll(RegExp(r'^\+?1'), '');
-              } else if (cleaned.startsWith('+')) {
-                cleaned = cleaned.replaceFirst(RegExp(r'^\+\d{1,4}\s*'), '');
-              }
-              _phoneController.text = cleaned.replaceAll(
-                RegExp(r'[\s\-\(\)]'),
-                '',
-              );
-            }
-            if (location.isNotEmpty && _locationController.text.isEmpty) {
-              _locationController.text = location;
-            }
-
-            _existingAvatarUrl = profilePic;
-            _serverVerificationStatus = status;
-            _serverRejectionReason = reason;
-
-            _existingLicenseFrontUrl =
-                creds['license_front']?.toString() ??
-                creds['license_document']?.toString();
-            _existingLicenseBackUrl =
-                creds['license_back']?.toString() ??
-                creds['license_back_document']?.toString();
-            _existingMedicalCardUrl =
-                creds['medical_card']?.toString() ??
-                creds['medical_card_document']?.toString();
-            _existingInsuranceUrl =
-                creds['insurance']?.toString() ??
-                creds['insurance_document']?.toString();
-
-            final mode = details['driver_mode']?.toString();
-            if (mode != null && driverModeOptions.contains(mode)) {
-              _driverMode = mode;
-            }
-            final license = details['license_class']?.toString();
-            if (license != null && licenseClassOptions.contains(license)) {
-              _licenseClass = license;
-            }
-            final exp = details['experience_years']?.toString();
-            if (exp != null && experienceOptions.contains(exp)) {
-              _experienceYears = exp;
-            }
-            final endorsements = details['endorsements']?.toString();
-            if (endorsements != null && _endorsementsController.text.isEmpty) {
-              _endorsementsController.text = endorsements;
-            }
-            final vehicles = details['vehicle_types']?.toString();
-            if (vehicles != null && _vehicleTypesController.text.isEmpty) {
-              _vehicleTypesController.text = vehicles;
-            }
-          });
-        }
+        final body = _asMap(jsonDecode(res.body));
+        final data = _asMap(body['data']);
+        _applyProfilePayload(data, markServerProfile: true);
       }
     } catch (_) {
     } finally {
@@ -312,7 +613,6 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
       _fullNameError = null;
       _phoneError = null;
       _locationError = null;
-      _driverModeError = null;
       _licenseClassError = null;
       _experienceYearsError = null;
       _documentsError = null;
@@ -343,10 +643,6 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
       });
     } else if (_currentStep == 2) {
       bool hasError = false;
-      if (_driverMode == null || _driverMode!.isEmpty) {
-        _driverModeError = 'Please select your driver mode';
-        hasError = true;
-      }
       if (_licenseClass == null || _licenseClass!.isEmpty) {
         _licenseClassError = 'Please select your license class';
         hasError = true;
@@ -427,90 +723,64 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
         request.fields['vehicle_types'] = _vehicleTypesController.text.trim();
       }
 
-      // 2. File Uploads (only attach if picked and file exists locally)
-      if (_avatarFile?.path != null && File(_avatarFile!.path!).existsSync()) {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'profile_picture',
-            _avatarFile!.path!,
-          ),
-        );
-      }
-      if (_licenseFrontFile?.path != null &&
-          File(_licenseFrontFile!.path!).existsSync()) {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'license_document',
-            _licenseFrontFile!.path!,
-          ),
-        );
-      }
-      if (_licenseBackFile?.path != null &&
-          File(_licenseBackFile!.path!).existsSync()) {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'license_back_document',
-            _licenseBackFile!.path!,
-          ),
-        );
-      }
-      if (_medicalCardFile?.path != null &&
-          File(_medicalCardFile!.path!).existsSync()) {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'medical_card_document',
-            _medicalCardFile!.path!,
-          ),
-        );
-      }
-      if (_insuranceFile?.path != null &&
-          File(_insuranceFile!.path!).existsSync()) {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'insurance_document',
-            _insuranceFile!.path!,
-          ),
-        );
+      // 2. File Uploads (handles both disk paths and Android SAF bytes fallback,
+      // with explicit MIME content-type headers).
+      final uploadMap = <String, UploadedFileInfo?>{
+        'profile_picture': _avatarFile,
+        'license_document': _licenseFrontFile,
+        'license_back_document': _licenseBackFile,
+        'medical_card_document': _medicalCardFile,
+        'insurance_document': _insuranceFile,
+      };
+      for (final entry in uploadMap.entries) {
+        final info = entry.value;
+        if (info == null) continue;
+        final part = await FileUploadHelper.toMultipartFile(entry.key, info);
+        if (part != null) {
+          request.files.add(part);
+        }
       }
 
       final streamedRes = await request.send().timeout(
-        const Duration(seconds: 40),
+        const Duration(seconds: 90),
       );
       final res = await http.Response.fromStream(streamedRes);
 
       if (res.statusCode == 200 || res.statusCode == 201) {
+        await _persistSubmittedProfileCache(res.body);
+        await _clearDraft();
         if (mounted) {
           setState(() => _isSubmitting = false);
+          final rootNav = Navigator.of(context, rootNavigator: true);
           Navigator.pop(context);
           widget.onVerificationComplete();
-          Navigator.of(
-            context,
-          ).pushNamedAndRemoveUntil(AppRoutes.adminApproval, (route) => false);
-          AppToast.success(
-            context,
-            'Driver profile & compliance documents submitted for Admin review!',
-            icon: Icons.hourglass_top_rounded,
-          );
+          final toastContext = rootNav.context;
+          if (toastContext.mounted) {
+            AppToast.success(
+              toastContext,
+              'Driver profile & compliance documents submitted for Admin review!',
+              icon: Icons.hourglass_top_rounded,
+            );
+          }
         }
       } else {
-        String errorMsg = 'Failed to submit profile (HTTP ${res.statusCode})';
-        try {
-          final errBody = jsonDecode(res.body);
-          if (errBody['message'] != null) {
-            errorMsg = errBody['message'].toString();
-          } else if (errBody['errors'] != null) {
-            final errs = errBody['errors'] as Map<String, dynamic>;
-            final firstVal = errs.values.first;
-            if (firstVal is List && firstVal.isNotEmpty) {
-              errorMsg = firstVal.first.toString();
-            }
-          }
-        } catch (_) {}
+        final errorMsg = DocumentVerificationModal.parseSubmissionError(
+          res.statusCode,
+          res.body,
+        );
 
         if (mounted) {
           setState(() => _isSubmitting = false);
           AppToast.error(context, errorMsg);
         }
+      }
+    } on TimeoutException {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+        AppToast.error(
+          context,
+          'Upload timed out. Please check your internet connection or use smaller files.',
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -520,29 +790,112 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
     }
   }
 
-  Future<void> _detectCurrentLocation() async {
-    setState(() => _isDetectingLocation = true);
+  Future<void> _persistSubmittedProfileCache(String responseBody) async {
     try {
-      final pos = await LocationService().getCurrentLocation();
-      if (pos != null && mounted) {
-        setState(() {
-          _locationController.text = 'Dallas, TX, United States (GPS Verified)';
-          _locationSuggestions = [];
-          _isLoadingSuggestions = false;
-        });
-        AppToast.success(
+      final existingRaw = await LocalStorage().getString(
+        AppConstants.keyUserData,
+      );
+      final cached = (existingRaw != null && existingRaw.isNotEmpty)
+          ? Map<String, dynamic>.from(_asMap(jsonDecode(existingRaw)))
+          : <String, dynamic>{};
+
+      final bodyMap = _asMap(jsonDecode(responseBody));
+      final serverData = _asMap(bodyMap['data']);
+      if (serverData.isNotEmpty) {
+        cached.addAll(serverData);
+      }
+
+      final submittedName = _fullNameController.text.trim();
+      final submittedLocation = _locationController.text.trim();
+      if (submittedName.isNotEmpty) {
+        cached['name'] = submittedName;
+        cached['full_name'] = submittedName;
+      }
+      if (submittedLocation.isNotEmpty) {
+        cached['current_location'] = submittedLocation;
+        final details = Map<String, dynamic>.from(
+          _asMap(cached['driver_details']),
+        );
+        details['current_location'] = submittedLocation;
+        cached['driver_details'] = details;
+      }
+      String num = _phoneController.text.trim();
+      if (num.startsWith('+${_selectedCountry.dialCode}')) {
+        num = num.substring(_selectedCountry.dialCode.length + 1);
+      } else if (num.startsWith(_selectedCountry.dialCode)) {
+        num = num.substring(_selectedCountry.dialCode.length);
+      }
+      if (num.isNotEmpty) {
+        cached['phone'] = '+${_selectedCountry.dialCode}$num';
+      }
+
+      await LocalStorage().setString(
+        AppConstants.keyUserData,
+        jsonEncode(cached),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _detectCurrentLocation() async {
+    setState(() {
+      _isDetectingLocation = true;
+      _locationError = null;
+    });
+    try {
+      final pos = await (widget.locationFetcher?.call() ??
+          LocationService().getCurrentLocation());
+      if (!mounted) return;
+
+      if (pos == null) {
+        AppToast.error(
           context,
-          'Current GPS location detected',
-          icon: Icons.my_location_rounded,
+          'Unable to detect GPS location. Enable location permission or enter your address.',
+        );
+        return;
+      }
+
+      final resolved = await (widget.reverseGeocoder?.call(
+            pos.latitude,
+            pos.longitude,
+          ) ??
+          PlaceAutocompleteService().reverseGeocode(
+            pos.latitude,
+            pos.longitude,
+          ));
+      if (!mounted) return;
+
+      final formatted = (resolved != null && resolved.trim().isNotEmpty)
+          ? resolved.trim()
+          : '${pos.latitude.toStringAsFixed(5)}, ${pos.longitude.toStringAsFixed(5)}';
+
+      setState(() {
+        _locationEditedByUser = true;
+        _locationController.text = formatted;
+        _locationError = null;
+        _locationSuggestions = [];
+        _isLoadingSuggestions = false;
+      });
+      AppToast.success(
+        context,
+        'Current GPS location detected',
+        icon: Icons.my_location_rounded,
+      );
+    } catch (_) {
+      if (mounted) {
+        AppToast.error(
+          context,
+          'Could not detect current location. Please enter your address manually.',
         );
       }
-    } catch (_) {}
-    if (mounted) {
-      setState(() => _isDetectingLocation = false);
+    } finally {
+      if (mounted) {
+        setState(() => _isDetectingLocation = false);
+      }
     }
   }
 
   void _onLocationChanged(String query) {
+    _locationEditedByUser = true;
     _locationDebounceTimer?.cancel();
     final clean = query.trim();
     if (clean.isEmpty) {
@@ -736,14 +1089,30 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
     );
   }
 
-  Future<void> _pickProfilePhoto() async {
+  Future<void> _pickForSlot({
+    required String slot,
+    required String title,
+    required void Function(UploadedFileInfo file) onPicked,
+  }) async {
+    await _saveDraft(pendingSlot: slot);
+    if (!mounted) return;
     final file = await FileUploadHelper.pickFileOrPhoto(
       context,
-      title: 'Upload Profile Photo',
+      title: title,
     );
-    if (file != null) {
-      setState(() => _avatarFile = file);
+    await _saveDraft(pendingSlot: '');
+    if (file != null && mounted) {
+      setState(() => onPicked(file));
+      await _saveDraft(pendingSlot: '');
     }
+  }
+
+  Future<void> _pickProfilePhoto() async {
+    await _pickForSlot(
+      slot: 'avatar',
+      title: 'Upload Profile Photo',
+      onPicked: (file) => _avatarFile = file,
+    );
   }
 
   @override
@@ -888,78 +1257,221 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
     );
   }
 
-  // --- Horizontal Stepper ---
+  // --- Responsive Horizontal Stepper (no text truncation on any screen width) ---
   Widget _buildStepper() {
-    return Row(
-      children: [
-        Flexible(child: _buildStepperItem(step: 1, title: 'Personal Info')),
-        _buildStepperConnector(isDone: _currentStep > 1),
-        Flexible(child: _buildStepperItem(step: 2, title: 'Driver Details')),
-        _buildStepperConnector(isDone: _currentStep > 2),
-        Flexible(child: _buildStepperItem(step: 3, title: 'Documents')),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isCompact = constraints.maxWidth < 420;
+        if (isCompact) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _buildCompactStepperItem(
+                  step: 1,
+                  title: 'Personal Info',
+                  hasLeftConnector: false,
+                  hasRightConnector: true,
+                  leftDone: false,
+                  rightDone: _currentStep > 1,
+                ),
+              ),
+              Expanded(
+                child: _buildCompactStepperItem(
+                  step: 2,
+                  title: 'Driver Details',
+                  hasLeftConnector: true,
+                  hasRightConnector: true,
+                  leftDone: _currentStep > 1,
+                  rightDone: _currentStep > 2,
+                ),
+              ),
+              Expanded(
+                child: _buildCompactStepperItem(
+                  step: 3,
+                  title: 'Documents',
+                  hasLeftConnector: true,
+                  hasRightConnector: false,
+                  leftDone: _currentStep > 2,
+                  rightDone: false,
+                ),
+              ),
+            ],
+          );
+        }
+
+        return Row(
+          children: [
+            Flexible(child: _buildStepperItem(step: 1, title: 'Personal Info')),
+            _buildStepperConnector(isDone: _currentStep > 1),
+            Flexible(child: _buildStepperItem(step: 2, title: 'Driver Details')),
+            _buildStepperConnector(isDone: _currentStep > 2),
+            Flexible(child: _buildStepperItem(step: 3, title: 'Documents')),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildStepCircle({
+    required int step,
+    required bool isDone,
+    required bool isActive,
+  }) {
+    return Container(
+      width: 22,
+      height: 22,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: isDone
+            ? successGreen
+            : isActive
+            ? primaryOrange
+            : Colors.white,
+        border: Border.all(
+          color: isDone
+              ? successGreen
+              : isActive
+              ? primaryOrange
+              : slate400,
+          width: 1.4,
+        ),
+      ),
+      child: Center(
+        child: isDone
+            ? const Icon(Icons.check_rounded, color: Colors.white, size: 13)
+            : Text(
+                '$step',
+                style: TextStyle(
+                  color: isActive ? Colors.white : slate500,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+      ),
+    );
+  }
+
+  Widget _buildCompactStepperItem({
+    required int step,
+    required String title,
+    required bool hasLeftConnector,
+    required bool hasRightConnector,
+    required bool leftDone,
+    required bool rightDone,
+  }) {
+    final isDone = _currentStep > step;
+    final isActive = _currentStep == step;
+    final canJump = step <= _currentStep || _hasExistingServerProfile;
+
+    return InkWell(
+      onTap: canJump
+          ? () => setState(() {
+                _isCountryDropdownOpen = false;
+                _currentStep = step;
+              })
+          : null,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    height: 1.5,
+                    color: hasLeftConnector
+                        ? (leftDone ? successGreen : slate200)
+                        : Colors.transparent,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: _buildStepCircle(
+                    step: step,
+                    isDone: isDone,
+                    isActive: isActive,
+                  ),
+                ),
+                Expanded(
+                  child: Container(
+                    height: 1.5,
+                    color: hasRightConnector
+                        ? (rightDone ? successGreen : slate200)
+                        : Colors.transparent,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Text(
+                title,
+                textAlign: TextAlign.center,
+                softWrap: true,
+                style: TextStyle(
+                  color: isActive
+                      ? primaryOrange
+                      : isDone
+                      ? slate700
+                      : slate400,
+                  fontSize: 11,
+                  fontWeight: isActive || isDone
+                      ? FontWeight.bold
+                      : FontWeight.w500,
+                  height: 1.25,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildStepperItem({required int step, required String title}) {
     final isDone = _currentStep > step;
     final isActive = _currentStep == step;
+    final canJump = step <= _currentStep || _hasExistingServerProfile;
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 22,
-          height: 22,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: isDone
-                ? successGreen
-                : isActive
-                ? primaryOrange
-                : Colors.white,
-            border: Border.all(
-              color: isDone
-                  ? successGreen
-                  : isActive
-                  ? primaryOrange
-                  : slate400,
-              width: 1.4,
+    return InkWell(
+      onTap: canJump
+          ? () => setState(() {
+                _isCountryDropdownOpen = false;
+                _currentStep = step;
+              })
+          : null,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildStepCircle(step: step, isDone: isDone, isActive: isActive),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                title,
+                softWrap: true,
+                style: TextStyle(
+                  color: isActive
+                      ? primaryOrange
+                      : isDone
+                      ? slate700
+                      : slate400,
+                  fontSize: 11.5,
+                  fontWeight: isActive || isDone
+                      ? FontWeight.bold
+                      : FontWeight.w500,
+                ),
+              ),
             ),
-          ),
-          child: Center(
-            child: isDone
-                ? const Icon(Icons.check_rounded, color: Colors.white, size: 13)
-                : Text(
-                    '$step',
-                    style: TextStyle(
-                      color: isActive ? Colors.white : slate500,
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-          ),
+          ],
         ),
-        const SizedBox(width: 5),
-        Flexible(
-          child: Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: isActive
-                  ? primaryOrange
-                  : isDone
-                  ? slate700
-                  : slate400,
-              fontSize: 11,
-              fontWeight: isActive || isDone
-                  ? FontWeight.bold
-                  : FontWeight.w500,
-            ),
-          ),
-        ),
-      ],
+      ),
     );
   }
 
@@ -1121,6 +1633,8 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
                     ),
                   ),
                   style: OutlinedButton.styleFrom(
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     side: const BorderSide(color: slate200, width: 1),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(5.0),
@@ -1293,7 +1807,13 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            _buildFieldLabel(label: 'Current Location', isRequired: true),
+            Expanded(
+              child: _buildFieldLabel(
+                label: 'Current Location',
+                isRequired: true,
+              ),
+            ),
+            const SizedBox(width: 8),
             InkWell(
               onTap: _isDetectingLocation ? null : _detectCurrentLocation,
               borderRadius: BorderRadius.circular(5.0),
@@ -1553,23 +2073,6 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
         ),
         const SizedBox(height: 16),
 
-        // Driver Mode Dropdown (matches user screenshot)
-        _buildFieldLabel(label: 'Driver Mode', isRequired: true),
-        const SizedBox(height: 5),
-        _CustomMinimalDropdown(
-          value: _driverMode,
-          hint: 'Select driver mode',
-          items: driverModeOptions,
-          errorText: _driverModeError,
-          onChanged: (val) {
-            setState(() {
-              _driverMode = val;
-              _driverModeError = null;
-            });
-          },
-        ),
-        const SizedBox(height: 14),
-
         // License Class Dropdown (matches user screenshot)
         _buildFieldLabel(label: 'License Class', isRequired: true),
         const SizedBox(height: 5),
@@ -1688,21 +2191,17 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
                 file: _licenseFrontFile,
                 existingUrl: _existingLicenseFrontUrl,
                 uploadSubtitle: 'JPG, PNG or PDF',
-                onPick: () async {
-                  final f = await FileUploadHelper.pickFileOrPhoto(
-                    context,
-                    title: 'Upload License Front Side',
-                  );
-                  if (f != null) {
-                    setState(() {
-                      _licenseFrontFile = f;
-                      if (_licenseBackFile != null ||
-                          _existingLicenseBackUrl != null) {
-                        _documentsError = null;
-                      }
-                    });
-                  }
-                },
+                onPick: () => _pickForSlot(
+                  slot: 'license_front',
+                  title: 'Upload License Front Side',
+                  onPicked: (f) {
+                    _licenseFrontFile = f;
+                    if (_licenseBackFile != null ||
+                        _existingLicenseBackUrl != null) {
+                      _documentsError = null;
+                    }
+                  },
+                ),
                 onRemove: () => setState(() => _licenseFrontFile = null),
               ),
             ),
@@ -1718,21 +2217,17 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
                 file: _licenseBackFile,
                 existingUrl: _existingLicenseBackUrl,
                 uploadSubtitle: 'JPG, PNG or PDF',
-                onPick: () async {
-                  final f = await FileUploadHelper.pickFileOrPhoto(
-                    context,
-                    title: 'Upload License Back Side',
-                  );
-                  if (f != null) {
-                    setState(() {
-                      _licenseBackFile = f;
-                      if (_licenseFrontFile != null ||
-                          _existingLicenseFrontUrl != null) {
-                        _documentsError = null;
-                      }
-                    });
-                  }
-                },
+                onPick: () => _pickForSlot(
+                  slot: 'license_back',
+                  title: 'Upload License Back Side',
+                  onPicked: (f) {
+                    _licenseBackFile = f;
+                    if (_licenseFrontFile != null ||
+                        _existingLicenseFrontUrl != null) {
+                      _documentsError = null;
+                    }
+                  },
+                ),
                 onRemove: () => setState(() => _licenseBackFile = null),
               ),
             ),
@@ -1753,13 +2248,11 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
                 file: _medicalCardFile,
                 existingUrl: _existingMedicalCardUrl,
                 uploadSubtitle: 'DOT Card / PDF',
-                onPick: () async {
-                  final f = await FileUploadHelper.pickFileOrPhoto(
-                    context,
-                    title: 'Upload Medical Certificate',
-                  );
-                  if (f != null) setState(() => _medicalCardFile = f);
-                },
+                onPick: () => _pickForSlot(
+                  slot: 'medical_card',
+                  title: 'Upload Medical Certificate',
+                  onPicked: (f) => _medicalCardFile = f,
+                ),
                 onRemove: () => setState(() => _medicalCardFile = null),
               ),
             ),
@@ -1775,13 +2268,11 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
                 file: _insuranceFile,
                 existingUrl: _existingInsuranceUrl,
                 uploadSubtitle: 'Insurance PDF',
-                onPick: () async {
-                  final f = await FileUploadHelper.pickFileOrPhoto(
-                    context,
-                    title: 'Upload Insurance Document',
-                  );
-                  if (f != null) setState(() => _insuranceFile = f);
-                },
+                onPick: () => _pickForSlot(
+                  slot: 'insurance',
+                  title: 'Upload Insurance Document',
+                  onPicked: (f) => _insuranceFile = f,
+                ),
                 onRemove: () => setState(() => _insuranceFile = null),
               ),
             ),
@@ -2293,6 +2784,8 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
           child: ElevatedButton(
             onPressed: _isSubmitting ? null : _nextStep,
             style: ElevatedButton.styleFrom(
+              minimumSize: const Size(0, 38),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               backgroundColor: primaryOrange,
               foregroundColor: Colors.white,
               elevation: 0,

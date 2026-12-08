@@ -1,3 +1,6 @@
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 abstract class ILocalStorage {
   Future<void> setString(String key, String value);
   Future<String?> getString(String key);
@@ -12,35 +15,54 @@ class LocalStorage implements ILocalStorage {
   factory LocalStorage() => _instance;
   LocalStorage._internal();
 
-  final Map<String, dynamic> _memoryCache = {};
+  /// Creates an isolated instance for testing persistence across restarts.
+  @visibleForTesting
+  LocalStorage.testing();
+
+  SharedPreferences? _prefs;
+
+  /// Pre-initializes [SharedPreferences] (safe to call multiple times).
+  Future<void> init() async {
+    _prefs ??= await SharedPreferences.getInstance();
+  }
+
+  Future<SharedPreferences> _getPrefs() async {
+    return _prefs ??= await SharedPreferences.getInstance();
+  }
 
   @override
   Future<void> setString(String key, String value) async {
-    _memoryCache[key] = value;
+    final prefs = await _getPrefs();
+    await prefs.setString(key, value);
   }
 
   @override
   Future<String?> getString(String key) async {
-    return _memoryCache[key] as String?;
+    final prefs = await _getPrefs();
+    return prefs.getString(key);
   }
 
   @override
   Future<void> setBool(String key, bool value) async {
-    _memoryCache[key] = value;
+    final prefs = await _getPrefs();
+    await prefs.setBool(key, value);
   }
 
   @override
   Future<bool?> getBool(String key) async {
-    return _memoryCache[key] as bool?;
+    final prefs = await _getPrefs();
+    return prefs.getBool(key);
   }
 
   @override
   Future<void> remove(String key) async {
-    _memoryCache.remove(key);
+    final prefs = await _getPrefs();
+    await prefs.remove(key);
   }
 
   @override
   Future<void> clear() async {
-    _memoryCache.clear();
+    final prefs = await _getPrefs();
+    await prefs.clear();
   }
 }

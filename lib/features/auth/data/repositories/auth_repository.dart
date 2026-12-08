@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/network/auth_session.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
 import '../datasources/auth_remote_data_source.dart';
@@ -8,6 +9,11 @@ import '../models/user_model.dart';
 
 abstract class IAuthRepository {
   Future<UserModel> login({required String email, required String password});
+  Future<UserModel> verifyLoginEmailOtp({
+    required String email,
+    required String code,
+  });
+  Future<int> resendLoginEmailOtp({required String email});
   Future<UserModel> verify2faLogin({
     required String email,
     required String code,
@@ -41,8 +47,11 @@ class AuthRepository implements IAuthRepository {
       password: password,
     );
     if (user.token != null && user.token!.isNotEmpty) {
-      await _secureStorage.write(AppConstants.keyAuthToken, user.token!);
-      await _localStorage.setString(AppConstants.keyAuthToken, user.token!);
+      await AuthSession.saveToken(
+        user.token!,
+        secureStorage: _secureStorage,
+        localStorage: _localStorage,
+      );
       await _localStorage.setString(
         AppConstants.keyUserData,
         jsonEncode(user.toJson()),
@@ -50,6 +59,34 @@ class AuthRepository implements IAuthRepository {
     }
     await _localStorage.setString(AppConstants.keySavedEmail, email);
     return user;
+  }
+
+  @override
+  Future<UserModel> verifyLoginEmailOtp({
+    required String email,
+    required String code,
+  }) async {
+    final user = await _remoteDataSource.verifyLoginEmailOtp(
+      email: email,
+      code: code,
+    );
+    if (user.token != null && user.token!.isNotEmpty) {
+      await AuthSession.saveToken(
+        user.token!,
+        secureStorage: _secureStorage,
+        localStorage: _localStorage,
+      );
+      await _localStorage.setString(
+        AppConstants.keyUserData,
+        jsonEncode(user.toJson()),
+      );
+    }
+    return user;
+  }
+
+  @override
+  Future<int> resendLoginEmailOtp({required String email}) {
+    return _remoteDataSource.resendLoginEmailOtp(email: email);
   }
 
   @override
@@ -62,8 +99,11 @@ class AuthRepository implements IAuthRepository {
       code: code,
     );
     if (user.token != null && user.token!.isNotEmpty) {
-      await _secureStorage.write(AppConstants.keyAuthToken, user.token!);
-      await _localStorage.setString(AppConstants.keyAuthToken, user.token!);
+      await AuthSession.saveToken(
+        user.token!,
+        secureStorage: _secureStorage,
+        localStorage: _localStorage,
+      );
       await _localStorage.setString(
         AppConstants.keyUserData,
         jsonEncode(user.toJson()),
@@ -90,12 +130,17 @@ class AuthRepository implements IAuthRepository {
     } catch (_) {}
     await _secureStorage.delete(AppConstants.keyAuthToken);
     await _secureStorage.delete(AppConstants.keyRefreshToken);
+    await _localStorage.remove(AppConstants.keyAuthToken);
     await _localStorage.remove(AppConstants.keyUserData);
   }
 
   @override
   Future<bool> isAuthenticated() async {
-    final token = await _secureStorage.read(AppConstants.keyAuthToken);
+    String? token;
+    try {
+      token = await _secureStorage.read(AppConstants.keyAuthToken);
+    } catch (_) {}
+    token ??= await _localStorage.getString(AppConstants.keyAuthToken);
     return token != null && token.isNotEmpty;
   }
 }

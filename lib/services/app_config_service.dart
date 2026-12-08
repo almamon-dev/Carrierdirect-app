@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import '../app/config/app_config.dart';
@@ -17,14 +18,13 @@ class AppConfigService {
   AppConfigService._internal();
 
   static const String _cacheKey = 'app_runtime_config';
-  static const String _defaultBaseUrl = String.fromEnvironment(
-    'API_BASE_URL',
-    defaultValue:
-    'https://roster-iso-temporal-contacted.trycloudflare.com/api/v1',
-  );
+  static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
+  static String get _defaultBaseUrl => _envBaseUrl.trim().isNotEmpty
+      ? _envBaseUrl.trim()
+      : AppConfig.defaultApiBaseUrl;
   static const String _defaultMapsApiKey = String.fromEnvironment(
     'GOOGLE_MAPS_API_KEY',
-    defaultValue: 'AIzaSyCpMW2SPdb1R3vzV3FsxqM2VEBM4iWhDZk',
+    defaultValue: '',
   );
 
   String _apiBaseUrl = _normalizeBaseUrl(_defaultBaseUrl);
@@ -73,6 +73,36 @@ class AppConfigService {
     }
   }
 
+  /// Loads non-secret development overrides (such as `API_BASE_URL`) from the
+  /// bundled `.env` asset in non-release builds when `--dart-define` was not set.
+  Future<void> loadEnvAsset({
+    Future<String> Function(String key)? loadAsset,
+  }) async {
+    if (kReleaseMode || _envBaseUrl.trim().isNotEmpty) return;
+    try {
+      final raw = await (loadAsset ?? rootBundle.loadString)('.env');
+      for (final rawLine in raw.split('\n')) {
+        final line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('#')) continue;
+        final eqIndex = line.indexOf('=');
+        if (eqIndex <= 0) continue;
+        final key = line.substring(0, eqIndex).trim();
+        var value = line.substring(eqIndex + 1).trim();
+        if (value.length >= 2 &&
+            ((value.startsWith('"') && value.endsWith('"')) ||
+                (value.startsWith("'") && value.endsWith("'")))) {
+          value = value.substring(1, value.length - 1).trim();
+        }
+        if (key == 'API_BASE_URL' && value.isNotEmpty) {
+          setApiBaseUrl(value);
+          AppConfig.debugLog('Loaded API_BASE_URL from .env: $_apiBaseUrl');
+        }
+      }
+    } catch (_) {
+      // Missing .env asset is safe; compile-time defaults remain active.
+    }
+  }
+
   /// Reset back to compile-time defaults (useful for unit tests).
   void resetToDefaults() {
     _apiBaseUrl = _normalizeBaseUrl(_defaultBaseUrl);
@@ -111,10 +141,9 @@ class AppConfigService {
       final response = await httpClient
           .get(
             uri,
-            headers: const {
+            headers: AppConfig.withDevHeaders(const {
               'Accept': 'application/json',
-              'ngrok-skip-browser-warning': 'true',
-            },
+            }),
           )
           .timeout(timeout);
 
@@ -136,7 +165,7 @@ class AppConfigService {
       await LocalStorage().setString(_cacheKey, jsonEncode(payload));
       return true;
     } catch (e) {
-      debugPrint('AppConfigService remote load skipped: $e');
+      AppConfig.debugLog('AppConfigService remote load skipped: $e');
       return false;
     } finally {
       if (shouldCloseClient) {

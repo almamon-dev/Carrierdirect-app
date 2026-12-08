@@ -13,10 +13,10 @@
         android:label="CarrierDirect Driver"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
-        <!-- Google Maps API Key -->
+        <!-- Google Maps API Key (injected via manifestPlaceholders from local.properties / env) -->
         <meta-data
             android:name="com.google.android.geo.API_KEY"
-            android:value="AIzaSyCpMW2SPdb1R3vzV3FsxqM2VEBM4iWhDZk" />
+            android:value="${GOOGLE_MAPS_API_KEY}" />
         <!-- Default FCM Notification Channel -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"

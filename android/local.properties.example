@@ -1,0 +1,6 @@
+# Copy to android/local.properties (which is gitignored) and fill in local values.
+# Do NOT commit real API keys or keystore credentials.
+sdk.dir=/path/to/Android/Sdk
+flutter.sdk=/path/to/flutter
+GOOGLE_MAPS_API_KEY=your_google_maps_android_api_key_here
+

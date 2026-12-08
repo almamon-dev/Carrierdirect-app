@@ -2,15 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:driver_app/core/constants/app_constants.dart';
+import 'package:driver_app/core/storage/local_storage.dart';
 import 'package:driver_app/core/storage/secure_storage.dart';
 import 'package:driver_app/features/trips/data/models/shipment_item_model.dart';
 import 'package:driver_app/services/location_service.dart';
 import 'package:driver_app/services/order_gps_tracker_service.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeLocationService extends LocationService {
   FakeLocationService() : super.testing();
@@ -89,6 +92,9 @@ void main() {
   late OrderGpsTrackerService tracker;
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    await LocalStorage().clear();
     await SecureStorage().deleteAll();
     await SecureStorage().write(AppConstants.keyAuthToken, 'test-driver-token');
     await SecureStorage().write(
@@ -282,7 +288,7 @@ void main() {
     });
 
     // Simulate persisted active shipment ID before app restart
-    await SecureStorage().write('cd_active_tracked_shipment', '106');
+    await LocalStorage().setString('cd_active_tracked_shipment', '106');
 
     final shipmentsOnBoot = [
       buildTestShipment(id: 'ORD-2026-10006', dbId: '106', rawStatus: 'in_transit'),

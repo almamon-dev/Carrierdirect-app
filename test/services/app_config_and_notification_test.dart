@@ -1,15 +1,22 @@
 import 'dart:convert';
 
 import 'package:driver_app/app/config/api_config.dart';
+import 'package:driver_app/app/config/app_config.dart';
 import 'package:driver_app/core/constants/api_constants.dart';
+import 'package:driver_app/core/storage/local_storage.dart';
 import 'package:driver_app/services/app_config_service.dart';
 import 'package:driver_app/services/notification_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  setUp(() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalStorage().clear();
     AppConfigService().resetToDefaults();
   });
 
@@ -73,7 +80,26 @@ void main() {
 
       expect(loaded, isFalse);
       expect(AppConfigService().isRemoteLoaded, isFalse);
-      expect(ApiConstants.googleMapsApiKey, isNotEmpty);
+      expect(ApiConstants.googleMapsApiKey, isEmpty);
+      expect(AppConfig.isDev, isTrue);
+      expect(AppConfig.enableVerboseLogging, isTrue);
+      expect(
+        AppConfig.devHeaders,
+        containsPair('ngrok-skip-browser-warning', 'true'),
+      );
+    });
+
+    test('loadEnvAsset parses API_BASE_URL from .env asset in debug mode', () async {
+      await AppConfigService().loadEnvAsset(
+        loadAsset: (_) async => '''
+# comment
+ENV=dev
+API_BASE_URL="https://tunnel.example.com/api/v1/"
+''',
+      );
+
+      expect(ApiConstants.baseUrl, 'https://tunnel.example.com/api/v1');
+      expect(ApiConfig.baseUrl, 'https://tunnel.example.com/api/v1');
     });
   });
 

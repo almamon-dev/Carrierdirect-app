@@ -11,6 +11,7 @@ import '../../core/routes/app_routes.dart';
 import '../../core/storage/local_storage.dart';
 import '../../core/storage/secure_storage.dart';
 import '../../core/theme/app_colors.dart';
+import '../../core/utils/driver_verification_guard.dart';
 import '../../services/app_config_service.dart';
 import '../../services/location_service.dart';
 import '../../services/notification_service.dart';
@@ -133,9 +134,17 @@ class _SplashScreenState extends State<SplashScreen>
           await LocalStorage().getBool(AppConstants.keyOnboardingCompleted) ??
               false;
 
-      // 1. First Launch or Location Permission Missing Gate
-      // If location is not yet granted on device, or onboarding not completed:
-      if (!isLocationGranted || !isOnboardingDone) {
+      // 1. If onboarding not yet completed on this device, navigate to the Onboarding walkthrough
+      if (!isOnboardingDone) {
+        if (!mounted) return;
+        Navigator.of(context).pushReplacementNamed(
+          AppRoutes.onboarding,
+        );
+        return;
+      }
+
+      // 2. If onboarding is complete but location permission not yet granted
+      if (!isLocationGranted) {
         if (!mounted) return;
         Navigator.of(context).pushReplacementNamed(
           AppRoutes.locationPermission,
@@ -158,7 +167,6 @@ class _SplashScreenState extends State<SplashScreen>
                 headers: {
                   'Accept': 'application/json',
                   'Authorization': 'Bearer $token',
-                  'ngrok-skip-browser-warning': 'true',
                 },
               )
               .timeout(const Duration(seconds: 4));
@@ -174,15 +182,25 @@ class _SplashScreenState extends State<SplashScreen>
             final verificationMap = data['verification'] is Map
                 ? data['verification'] as Map<String, dynamic>
                 : <String, dynamic>{};
-            final isVerified = data['is_verified'] == true ||
-                verificationMap['is_verified'] == true;
+            final isVerifiedFlag = data['is_verified'] == true ||
+                data['is_verified'] == 1 ||
+                verificationMap['is_verified'] == true ||
+                verificationMap['is_verified'] == 1;
             final status = (data['verification_status'] ??
                     verificationMap['status'] ??
                     '')
                 .toString()
                 .toLowerCase();
+            await DriverVerificationGuard.syncCachedVerification(
+              isVerified: isVerifiedFlag,
+              status: status,
+            );
+            if (!mounted) return;
 
-            if (!isVerified || (status != 'verified' && status != 'approved')) {
+            if (!DriverVerificationGuard.isAdminVerified(
+              isVerified: isVerifiedFlag,
+              status: status,
+            )) {
               Navigator.of(context).pushReplacementNamed(
                 AppRoutes.adminApproval,
               );
@@ -210,14 +228,23 @@ class _SplashScreenState extends State<SplashScreen>
             Navigator.of(context).pushReplacementNamed(AppRoutes.login);
             return;
           } else {
-            // Server error / temporary backend issue -> grant offline Dashboard access
-            Navigator.of(context).pushReplacementNamed(AppRoutes.dashboard);
+            // Server error -> allow Dashboard only if cached user is verified by admin
+            final cachedVerified =
+                await DriverVerificationGuard.isCachedUserVerified();
+            if (!mounted) return;
+            Navigator.of(context).pushReplacementNamed(
+              cachedVerified ? AppRoutes.dashboard : AppRoutes.adminApproval,
+            );
             return;
           }
         } catch (_) {
-          // Timeout or offline -> allow entering Dashboard with cached data
+          // Timeout or offline -> allow Dashboard only if cached user is verified by admin
+          final cachedVerified =
+              await DriverVerificationGuard.isCachedUserVerified();
           if (!mounted) return;
-          Navigator.of(context).pushReplacementNamed(AppRoutes.dashboard);
+          Navigator.of(context).pushReplacementNamed(
+            cachedVerified ? AppRoutes.dashboard : AppRoutes.adminApproval,
+          );
           return;
         }
       }
@@ -268,33 +295,48 @@ class _SplashScreenState extends State<SplashScreen>
                 ),
               );
             },
-            child: Hero(
-              tag: 'app_logo',
-              child: Image.asset(
-                'assets/images/Logo.png',
-                width: logoWidth,
-                fit: BoxFit.contain,
-                errorBuilder: (_, _, _) => const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.location_on_rounded,
-                      color: AppColors.primary,
-                      size: 52,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Hero(
+                  tag: 'app_logo',
+                  child: Image.asset(
+                    'assets/images/Logo.png',
+                    width: logoWidth,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.location_on_rounded,
+                          color: AppColors.primary,
+                          size: 52,
+                        ),
+                        SizedBox(width: 10),
+                        Text(
+                          'CarrierDirect',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 34,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                      ],
                     ),
-                    SizedBox(width: 10),
-                    Text(
-                      'CarrierDirect',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 34,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+                const SizedBox(height: 14),
+                Text(
+                  'Connecting Freight • Empowering Drivers',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.70),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ],
             ),
           ),
         ),

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "625612915109",
+    "project_id": "carrierdirect-8f7ee",
+    "storage_bucket": "carrierdirect-8f7ee.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:625612915109:android:c4271c3f6d34c8cd44a84c",
+        "android_client_info": {
+          "package_name": "com.carrierdirect.driver"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDaCoTDMgtOJH2Xfda1ch57MoBYy_dkUD0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

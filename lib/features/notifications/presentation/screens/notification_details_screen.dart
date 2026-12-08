@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
@@ -7,7 +11,6 @@ import '../../../../core/constants/app_constants.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
 import '../../../../shared/utils/app_toast.dart';
-import '../../../trips/presentation/screens/bol_paperwork_screen.dart';
 import '../../../trips/presentation/screens/in_app_navigation_screen.dart';
 import '../../../trips/presentation/screens/shipment_details_screen.dart';
 import '../../../trips/presentation/screens/trips_screen.dart';
@@ -30,6 +33,7 @@ class NotificationDetailsScreen extends StatefulWidget {
 
 class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
   late NotificationModel _notif;
+  bool _isLoadingAction = false;
 
   static const Color primaryColor = AppColors.primary;
   static const Color lightBg = Color(0xFFF8FAFC);
@@ -92,8 +96,6 @@ class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
     switch (category) {
       case NotificationCategory.dockSecurity:
         return const Color(0xFFEA580C);
-      case NotificationCategory.paperworkBol:
-        return const Color(0xFF0284C7);
       case NotificationCategory.trafficAlert:
         return const Color(0xFFEF4444);
       case NotificationCategory.loadAssignment:
@@ -109,8 +111,6 @@ class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
     switch (category) {
       case NotificationCategory.dockSecurity:
         return Icons.warehouse_rounded;
-      case NotificationCategory.paperworkBol:
-        return Icons.description_rounded;
       case NotificationCategory.trafficAlert:
         return Icons.warning_amber_rounded;
       case NotificationCategory.loadAssignment:
@@ -126,8 +126,6 @@ class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
     switch (category) {
       case NotificationCategory.dockSecurity:
         return 'Dock & Security Clearance';
-      case NotificationCategory.paperworkBol:
-        return 'Electronic Paperwork (BOL)';
       case NotificationCategory.trafficAlert:
         return 'Road & Traffic Alert';
       case NotificationCategory.loadAssignment:
@@ -139,71 +137,104 @@ class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
     }
   }
 
-  void _handlePrimaryAction() {
-    final shipmentId = _notif.shipmentId ?? 'SHP-987654';
+  Future<void> _handlePrimaryAction() async {
+    if (_isLoadingAction) return;
+    final rawShipmentId = _notif.shipmentId?.trim() ?? '';
+    if (rawShipmentId.isEmpty) {
+      AppToast.error(
+        context,
+        'No shipment ID associated with this notification.',
+      );
+      return;
+    }
 
-    switch (_notif.category) {
-      case NotificationCategory.dockSecurity:
-      case NotificationCategory.trafficAlert:
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => InAppNavigationScreen(
-              shipment: ShipmentItem(
-                id: shipmentId,
-                status: ShipmentFilter.inProgress,
-                originTitle: 'Warehouse Logistics',
-                originAddress: 'Port Logistics Park',
-                destTitle: 'Starlight Supermarket Central',
-                destAddress: 'Dock 12, 742 Evergreen Terrace',
-                date: 'Today',
-                time: '04:30 PM',
-                cargoType: 'Commercial Goods',
-                distanceKm: 25.0,
-                statusLabel: 'In Transit',
-              ),
-            ),
-          ),
-        );
-        break;
+    setState(() => _isLoadingAction = true);
+    try {
+      final token =
+          await SecureStorage().read(AppConstants.keyAuthToken) ??
+          await LocalStorage().getString(AppConstants.keyAuthToken);
+      if (token == null || token.isEmpty) {
+        if (mounted) {
+          AppToast.error(context, 'Please log in to view shipment details.');
+        }
+        return;
+      }
 
-      case NotificationCategory.paperworkBol:
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => BolPaperworkScreen(
-              shipmentId: shipmentId,
-              originTitle: 'ABC Warehouse Logistics',
-              destTitle: 'Starlight Supermarket Central',
-            ),
-          ),
-        );
-        break;
+      final cleanId = rawShipmentId.replaceAll('#', '').trim();
+      final uri = Uri.parse(
+        '${ApiConstants.baseUrl}/driver/shipments/$cleanId',
+      );
+      final res = await http
+          .get(
+            uri,
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(const Duration(seconds: 10));
 
-      case NotificationCategory.loadAssignment:
-      case NotificationCategory.complianceSafety:
-      case NotificationCategory.chatMessage:
-        Navigator.push(
+      if (!mounted) return;
+
+      if (res.statusCode == 404) {
+        AppToast.error(context, 'Shipment #$cleanId was not found.');
+        return;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        AppToast.error(
           context,
-          MaterialPageRoute(
-            builder: (_) => ShipmentDetailsScreen(
-              shipment: ShipmentItem(
-                id: shipmentId,
-                status: ShipmentFilter.inProgress,
-                originTitle: 'ABC Warehouse Logistics',
-                originAddress: 'Bay 4, Port Logistics Park',
-                destTitle: 'Starlight Supermarket Central',
-                destAddress: 'Dock 12, 742 Evergreen Terrace',
-                date: 'Today',
-                time: '04:30 PM',
-                cargoType: 'Refrigerated Dairy & Goods',
-                distanceKm: 42.8,
-                statusLabel: 'In Transit',
-              ),
-            ),
-          ),
+          'Failed to load shipment (HTTP ${res.statusCode}).',
         );
-        break;
+        return;
+      }
+
+      final body = jsonDecode(res.body);
+      if (body is! Map<String, dynamic> ||
+          body['data'] is! Map<String, dynamic>) {
+        AppToast.error(context, 'Invalid shipment response from server.');
+        return;
+      }
+
+      final shipment = ShipmentItem.fromJson(
+        body['data'] as Map<String, dynamic>,
+      );
+
+      switch (_notif.category) {
+        case NotificationCategory.dockSecurity:
+        case NotificationCategory.trafficAlert:
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => InAppNavigationScreen(shipment: shipment),
+            ),
+          );
+          break;
+
+        case NotificationCategory.loadAssignment:
+        case NotificationCategory.complianceSafety:
+        case NotificationCategory.chatMessage:
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => ShipmentDetailsScreen(shipment: shipment),
+            ),
+          );
+          break;
+      }
+    } on SocketException {
+      if (mounted) {
+        AppToast.error(context, 'No internet connection. Please try again.');
+      }
+    } on TimeoutException {
+      if (mounted) {
+        AppToast.error(context, 'Request timed out while loading shipment.');
+      }
+    } catch (e) {
+      if (mounted) {
+        AppToast.error(context, 'Unable to load shipment details.');
+      }
+    } finally {
+      if (mounted) setState(() => _isLoadingAction = false);
     }
   }
 
@@ -459,13 +490,22 @@ class _NotificationDetailsScreenState extends State<NotificationDetailsScreen> {
                   width: double.infinity,
                   height: 38,
                   child: ElevatedButton.icon(
-                    onPressed: _handlePrimaryAction,
-                    icon: Icon(
-                      _notif.actionIcon ?? Icons.arrow_forward_rounded,
-                      size: 16,
-                    ),
+                    onPressed: _isLoadingAction ? null : _handlePrimaryAction,
+                    icon: _isLoadingAction
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Icon(
+                            _notif.actionIcon ?? Icons.arrow_forward_rounded,
+                            size: 16,
+                          ),
                     label: Text(
-                      _notif.actionLabel!,
+                      _isLoadingAction ? 'Loading...' : _notif.actionLabel!,
                       style: const TextStyle(
                         fontWeight: FontWeight.bold,
                         fontSize: 13,

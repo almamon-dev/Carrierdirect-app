@@ -1,11 +1,19 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
+import '../../../../core/constants/api_constants.dart';
+import '../../../../core/constants/app_constants.dart';
+import '../../../../core/storage/local_storage.dart';
+import '../../../../core/storage/secure_storage.dart';
+import '../../../../services/order_gps_tracker_service.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../chat/presentation/screens/chat_screen.dart';
-import '../../../trips/presentation/screens/trips_screen.dart';
+import '../../../trips/data/models/shipment_item_model.dart';
 
-class DispatchSupportModal extends StatelessWidget {
+class DispatchSupportModal extends StatefulWidget {
   const DispatchSupportModal({super.key});
 
   static Future<void> show(BuildContext context) {
@@ -17,12 +25,81 @@ class DispatchSupportModal extends StatelessWidget {
     );
   }
 
+  @override
+  State<DispatchSupportModal> createState() => _DispatchSupportModalState();
+}
+
+class _DispatchSupportModalState extends State<DispatchSupportModal> {
   static const Color primaryOrange = Color(0xFFFF5722);
   static const Color slate900 = Color(0xFF0F172A);
-  static const Color slate700 = Color(0xFF334155);
   static const Color slate500 = Color(0xFF64748B);
   static const Color slate200 = Color(0xFFE2E8F0);
   static const Color slate50 = Color(0xFFF8FAFC);
+
+  bool _isLoadingShipment = true;
+  ShipmentItem? _activeShipment;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveActiveShipment();
+  }
+
+  Future<void> _resolveActiveShipment() async {
+    final tracked = OrderGpsTrackerService().activeShipment;
+    if (tracked != null) {
+      if (mounted) {
+        setState(() {
+          _activeShipment = tracked;
+          _isLoadingShipment = false;
+        });
+      }
+      return;
+    }
+
+    try {
+      final token =
+          await SecureStorage().read(AppConstants.keyAuthToken) ??
+          await LocalStorage().getString(AppConstants.keyAuthToken);
+      if (token != null && token.isNotEmpty) {
+        final uri = Uri.parse(
+          '${ApiConstants.baseUrl}${ApiConstants.driverShipments}',
+        );
+        final res = await http
+            .get(
+              uri,
+              headers: {
+                'Accept': 'application/json',
+                'Authorization': 'Bearer $token',
+              },
+            )
+            .timeout(const Duration(seconds: 8));
+
+        if (res.statusCode == 200) {
+          final body = jsonDecode(res.body);
+          if (body is Map<String, dynamic> &&
+              body['data'] is Map<String, dynamic>) {
+            final rawList = body['data']['shipments'] as List<dynamic>? ?? [];
+            for (final item in rawList) {
+              if (item is Map<String, dynamic>) {
+                final parsed = ShipmentItem.fromJson(item);
+                if (OrderGpsTrackerService.isShipmentEligibleForTracking(
+                  parsed,
+                )) {
+                  _activeShipment = parsed;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (mounted) {
+      setState(() => _isLoadingShipment = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -84,34 +161,36 @@ class DispatchSupportModal extends StatelessWidget {
               ),
               const SizedBox(height: 16),
 
-              // 1. Live Chat
+              // 1. Live Chat (opens with real active shipment, or disabled empty state)
               _buildSupportOption(
                 context: context,
                 icon: Icons.chat_bubble_outline_rounded,
-                iconColor: const Color(0xFF0284C7),
-                iconBg: const Color(0xFFF0F9FF),
+                iconColor: _activeShipment != null
+                    ? const Color(0xFF0284C7)
+                    : slate500,
+                iconBg: _activeShipment != null
+                    ? const Color(0xFFF0F9FF)
+                    : slate50,
                 title: 'Live Dispatch Chat',
-                subtitle: 'Real-time 24/7 messaging with your dispatcher',
-                badgeText: 'ONLINE',
-                badgeColor: const Color(0xFF059669),
+                subtitle: _isLoadingShipment
+                    ? 'Checking your active shipment...'
+                    : (_activeShipment != null
+                          ? 'Chat regarding shipment #${_activeShipment!.id}'
+                          : 'No active shipment — start a trip to message dispatch'),
+                badgeText: _isLoadingShipment
+                    ? 'LOADING'
+                    : (_activeShipment != null ? 'ONLINE' : 'NO ACTIVE TRIP'),
+                badgeColor: _isLoadingShipment
+                    ? slate500
+                    : (_activeShipment != null
+                          ? const Color(0xFF059669)
+                          : const Color(0xFFD97706)),
+                enabled: !_isLoadingShipment && _activeShipment != null,
                 onTap: () {
+                  final active = _activeShipment;
+                  if (active == null) return;
                   Navigator.pop(context);
-                  ChatScreen.openForShipment(
-                    context,
-                    shipment: const ShipmentItem(
-                      id: 'ORD-2026-10001',
-                      status: ShipmentFilter.inProgress,
-                      originTitle: 'Dhaka Central Freight Hub',
-                      originAddress: 'Tejgaon Industrial Area, Bay 4, Dhaka',
-                      destTitle: 'Chittagong Port Terminal',
-                      destAddress: 'Dock 12, Agrabad Port Area, Chittagong',
-                      date: 'Today',
-                      time: '04:30 PM',
-                      cargoType: 'Euro Pallets (EPAL-1)',
-                      distanceKm: 250.0,
-                      statusLabel: 'In Transit',
-                    ),
-                  );
+                  ChatScreen.openForShipment(context, shipment: active);
                 },
               ),
               const SizedBox(height: 10),
@@ -182,11 +261,14 @@ class DispatchSupportModal extends StatelessWidget {
     required String subtitle,
     String? badgeText,
     Color? badgeColor,
+    bool enabled = true,
     required VoidCallback onTap,
   }) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6.0),
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.65,
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: BorderRadius.circular(6.0),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
@@ -256,9 +338,14 @@ class DispatchSupportModal extends StatelessWidget {
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right_rounded, color: slate500, size: 20),
+            Icon(
+              Icons.chevron_right_rounded,
+              color: enabled ? slate500 : slate200,
+              size: 20,
+            ),
           ],
         ),
+      ),
       ),
     );
   }

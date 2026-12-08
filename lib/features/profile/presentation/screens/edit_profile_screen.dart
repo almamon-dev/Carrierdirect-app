@@ -1,7 +1,15 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:country_picker/country_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/constants/api_constants.dart';
+import '../../../../core/constants/app_constants.dart';
+import '../../../../core/storage/local_storage.dart';
+import '../../../../core/storage/secure_storage.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../../shared/utils/file_upload_helper.dart';
 
@@ -10,6 +18,10 @@ class EditProfileScreen extends StatefulWidget {
   final String? initialPhone;
   final String? initialEmail;
   final String? initialAddress;
+  final String? initialCdlNumber;
+  final String? initialDotMedNumber;
+  final String? initialInsuranceNumber;
+  final String? initialEmergencyContact;
 
   const EditProfileScreen({
     super.key,
@@ -17,6 +29,10 @@ class EditProfileScreen extends StatefulWidget {
     this.initialPhone,
     this.initialEmail,
     this.initialAddress,
+    this.initialCdlNumber,
+    this.initialDotMedNumber,
+    this.initialInsuranceNumber,
+    this.initialEmergencyContact,
   });
 
   @override
@@ -38,6 +54,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   String _selectedCountryFlag = '🇺🇸';
   String _selectedCountryCode = '+1';
+  bool _isSaving = false;
 
   static const Color primaryColor = AppColors.primary;
   static const Color lightBg = AppColors.background;
@@ -50,11 +67,31 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   @override
   void initState() {
     super.initState();
-    _nameController = TextEditingController(
-      text: widget.initialName ?? 'Driver Captain',
+    _nameController = TextEditingController(text: widget.initialName ?? '');
+    _phoneController = TextEditingController();
+    _applyPhoneInitialValue(widget.initialPhone ?? '');
+    _emailController = TextEditingController(text: widget.initialEmail ?? '');
+    _addressController = TextEditingController(
+      text: widget.initialAddress ?? '',
+    );
+    _cdlController = TextEditingController(
+      text: widget.initialCdlNumber ?? '',
+    );
+    _dotMedController = TextEditingController(
+      text: widget.initialDotMedNumber ?? '',
+    );
+    _insuranceController = TextEditingController(
+      text: widget.initialInsuranceNumber ?? '',
+    );
+    _emergencyController = TextEditingController(
+      text: widget.initialEmergencyContact ?? '',
     );
 
-    String phone = widget.initialPhone ?? '5552348901';
+    _prefillFromLoggedInProfile();
+  }
+
+  void _applyPhoneInitialValue(String rawPhone) {
+    String phone = rawPhone.trim();
     if (phone.startsWith('+880') || phone.startsWith('880')) {
       _selectedCountryCode = '+880';
       _selectedCountryFlag = '🇧🇩';
@@ -65,20 +102,130 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
       _selectedCountryFlag = '🇺🇸';
       phone = phone.replaceFirst(RegExp(r'^\+1'), '');
     }
+    _phoneController.text = phone;
+  }
 
-    _phoneController = TextEditingController(text: phone);
-    _emailController = TextEditingController(
-      text: widget.initialEmail ?? 'balbrigganconnected@gmail.com',
-    );
-    _addressController = TextEditingController(
-      text: widget.initialAddress ?? '742 Evergreen Terrace, Dallas, TX 75201',
-    );
-    _cdlController = TextEditingController(text: 'TX-CDL-89420-A');
-    _dotMedController = TextEditingController(text: 'DOT-MED-993841');
-    _insuranceController = TextEditingController(text: 'INS-POL-49201');
-    _emergencyController = TextEditingController(
-      text: 'Sarah Jenkins • +1 555-019-3344',
-    );
+  Future<void> _prefillFromLoggedInProfile() async {
+    try {
+      final rawUser = await LocalStorage().getString(AppConstants.keyUserData);
+      if (rawUser != null && rawUser.isNotEmpty) {
+        final decoded = jsonDecode(rawUser);
+        if (decoded is Map<String, dynamic> && mounted) {
+          setState(() {
+            if (_nameController.text.isEmpty && decoded['name'] != null) {
+              _nameController.text = decoded['name'].toString();
+            }
+            if (_emailController.text.isEmpty && decoded['email'] != null) {
+              _emailController.text = decoded['email'].toString();
+            }
+            if (_phoneController.text.isEmpty && decoded['phone'] != null) {
+              _applyPhoneInitialValue(decoded['phone'].toString());
+            }
+          });
+        }
+      }
+
+      final token =
+          await SecureStorage().read(AppConstants.keyAuthToken) ??
+          await LocalStorage().getString(AppConstants.keyAuthToken);
+      if (token == null || token.isEmpty) return;
+
+      final uri = Uri.parse(
+        '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
+      );
+      final res = await http
+          .get(
+            uri,
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (res.statusCode == 200 && mounted) {
+        final body = jsonDecode(res.body);
+        final data = body is Map<String, dynamic> && body['data'] is Map
+            ? Map<String, dynamic>.from(body['data'] as Map)
+            : <String, dynamic>{};
+        final details = data['driver_details'] is Map
+            ? Map<String, dynamic>.from(data['driver_details'] as Map)
+            : <String, dynamic>{};
+        final creds = data['credentials'] is Map
+            ? Map<String, dynamic>.from(data['credentials'] as Map)
+            : <String, dynamic>{};
+        final personal = data['personal'] is Map
+            ? Map<String, dynamic>.from(data['personal'] as Map)
+            : <String, dynamic>{};
+
+        setState(() {
+          final name =
+              (data['name'] ?? data['full_name'] ?? '').toString().trim();
+          if (_nameController.text.isEmpty && name.isNotEmpty) {
+            _nameController.text = name;
+          }
+          final email = (data['email'] ?? '').toString().trim();
+          if (_emailController.text.isEmpty && email.isNotEmpty) {
+            _emailController.text = email;
+          }
+          final phone =
+              (data['phone'] ??
+                      data['phone_number'] ??
+                      personal['phone'] ??
+                      details['phone'] ??
+                      '')
+                  .toString()
+                  .trim();
+          if (_phoneController.text.isEmpty && phone.isNotEmpty) {
+            _applyPhoneInitialValue(phone);
+          }
+          final address =
+              (details['current_location'] ??
+                      personal['current_location'] ??
+                      personal['address'] ??
+                      data['address'] ??
+                      '')
+                  .toString()
+                  .trim();
+          if (_addressController.text.isEmpty && address.isNotEmpty) {
+            _addressController.text = address;
+          }
+          final cdl =
+              (creds['license_number'] ?? details['license_number'] ?? '')
+                  .toString()
+                  .trim();
+          if (_cdlController.text.isEmpty && cdl.isNotEmpty) {
+            _cdlController.text = cdl;
+          }
+          final dotMed =
+              (creds['medical_card_number'] ??
+                      details['medical_card_number'] ??
+                      '')
+                  .toString()
+                  .trim();
+          if (_dotMedController.text.isEmpty && dotMed.isNotEmpty) {
+            _dotMedController.text = dotMed;
+          }
+          final insurance =
+              (creds['insurance_number'] ?? details['insurance_number'] ?? '')
+                  .toString()
+                  .trim();
+          if (_insuranceController.text.isEmpty && insurance.isNotEmpty) {
+            _insuranceController.text = insurance;
+          }
+          final emergency =
+              (details['emergency_contact'] ??
+                      personal['emergency_contact'] ??
+                      data['emergency_contact'] ??
+                      '')
+                  .toString()
+                  .trim();
+          if (_emergencyController.text.isEmpty && emergency.isNotEmpty) {
+            _emergencyController.text = emergency;
+          }
+        });
+      }
+    } catch (_) {}
   }
 
   @override
@@ -94,14 +241,142 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     super.dispose();
   }
 
-  void _saveProfile() {
-    if (_formKey.currentState?.validate() ?? false) {
-      AppToast.success(
-        context,
-        'Profile and driver credentials updated successfully!',
+  Future<void> _saveProfile() async {
+    if (_isSaving) return;
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    setState(() => _isSaving = true);
+    try {
+      final token =
+          await SecureStorage().read(AppConstants.keyAuthToken) ??
+          await LocalStorage().getString(AppConstants.keyAuthToken);
+      if (token == null || token.isEmpty) {
+        if (!mounted) return;
+        AppToast.error(context, 'Session expired. Please log in again.');
+        return;
+      }
+
+      final name = _nameController.text.trim();
+      final email = _emailController.text.trim();
+      final address = _addressController.text.trim();
+      final phoneDigits = _phoneController.text.trim().replaceAll(
+        RegExp(r'[\s\-\(\)]'),
+        '',
       );
-      Navigator.of(context).pop();
+      final fullPhone = phoneDigits.isEmpty
+          ? ''
+          : phoneDigits.startsWith('+')
+          ? phoneDigits
+          : '$_selectedCountryCode$phoneDigits';
+
+      final fields = <String, String>{
+        'full_name': name,
+        if (fullPhone.isNotEmpty) 'phone': fullPhone,
+        if (email.isNotEmpty) 'email': email,
+        if (address.isNotEmpty) 'current_location': address,
+        if (_cdlController.text.trim().isNotEmpty)
+          'license_number': _cdlController.text.trim(),
+        if (_dotMedController.text.trim().isNotEmpty)
+          'medical_card_number': _dotMedController.text.trim(),
+        if (_insuranceController.text.trim().isNotEmpty)
+          'insurance_number': _insuranceController.text.trim(),
+        if (_emergencyController.text.trim().isNotEmpty)
+          'emergency_contact': _emergencyController.text.trim(),
+      };
+
+      // The backend exposes POST /driver/profile/setup as the only profile
+      // write endpoint (PUT/PATCH /driver/profile return 405).
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('${ApiConstants.baseUrl}${ApiConstants.completeProfileSetup}'),
+      );
+      request.headers.addAll({
+        'Accept': 'application/json',
+        'Authorization': 'Bearer $token',
+      });
+      request.fields.addAll(fields);
+
+      final streamed = await request.send().timeout(
+        const Duration(seconds: 30),
+      );
+      final res = await http.Response.fromStream(streamed);
+      if (!mounted) return;
+
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        await _updateCachedUser(fields, res.body);
+        if (!mounted) return;
+        AppToast.success(context, 'Profile updated successfully');
+        Navigator.of(context).pop(true);
+        return;
+      }
+
+      if (res.statusCode == 401) {
+        AppToast.error(context, 'Session expired. Please log in again.');
+        return;
+      }
+
+      String message = 'Could not update profile. Please try again.';
+      try {
+        final body = jsonDecode(res.body);
+        if (body is Map) {
+          final errors = body['errors'];
+          if (errors is Map && errors.isNotEmpty) {
+            final first = errors.values.first;
+            message = first is List && first.isNotEmpty
+                ? first.first.toString()
+                : first.toString();
+          } else if (body['message'] != null) {
+            message = body['message'].toString();
+          }
+        }
+      } catch (_) {}
+      AppToast.error(context, message);
+    } on TimeoutException {
+      if (mounted) {
+        AppToast.error(context, 'Request timed out. Check your connection.');
+      }
+    } catch (_) {
+      if (mounted) {
+        AppToast.error(context, 'Could not update profile. Please try again.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
     }
+  }
+
+  Future<void> _updateCachedUser(
+    Map<String, String> fields,
+    String responseBody,
+  ) async {
+    try {
+      final raw = await LocalStorage().getString(AppConstants.keyUserData);
+      final cached = <String, dynamic>{};
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) cached.addAll(Map<String, dynamic>.from(decoded));
+      }
+      try {
+        final body = jsonDecode(responseBody);
+        if (body is Map && body['data'] is Map) {
+          cached.addAll(Map<String, dynamic>.from(body['data'] as Map));
+        }
+      } catch (_) {}
+      final name = fields['full_name'];
+      if (name != null && name.isNotEmpty) {
+        cached['name'] = name;
+        cached['full_name'] = name;
+      }
+      for (final key in ['phone', 'email', 'current_location']) {
+        final value = fields[key];
+        if (value != null && value.isNotEmpty) cached[key] = value;
+      }
+      await LocalStorage().setString(
+        AppConstants.keyUserData,
+        jsonEncode(cached),
+      );
+    } catch (_) {}
   }
 
   // Official Country Picker Bottom Sheet Modal
@@ -264,21 +539,23 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                                 mainAxisAlignment:
                                     MainAxisAlignment.spaceBetween,
                                 children: [
-                                  const Column(
+                                  Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      Text(
+                                      const Text(
                                         'HOLDER',
                                         style: TextStyle(
                                           color: textMuted,
                                           fontSize: 10.5,
                                         ),
                                       ),
-                                      SizedBox(height: 2),
+                                      const SizedBox(height: 2),
                                       Text(
-                                        'Driver Captain',
-                                        style: TextStyle(
+                                        _nameController.text.trim().isNotEmpty
+                                            ? _nameController.text.trim()
+                                            : 'Driver',
+                                        style: const TextStyle(
                                           color: textMain,
                                           fontSize: 13.5,
                                           fontWeight: FontWeight.bold,
@@ -464,14 +741,16 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                     ],
                   ),
                   GestureDetector(
-                    onTap: _saveProfile,
+                    onTap: _isSaving ? null : _saveProfile,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
                         vertical: 7,
                       ),
                       decoration: BoxDecoration(
-                        color: primaryColor,
+                        color: _isSaving
+                            ? primaryColor.withValues(alpha: 0.6)
+                            : primaryColor,
                         borderRadius: BorderRadius.circular(6.0),
                         boxShadow: [
                           BoxShadow(
@@ -481,14 +760,23 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                           ),
                         ],
                       ),
-                      child: const Text(
-                        'Save',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
+                      child: _isSaving
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Text(
+                              'Save',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                     ),
                   ),
                 ],
@@ -582,19 +870,21 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                               ],
                             ),
                             const SizedBox(height: 10),
-                            const Row(
+                            Row(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 Text(
-                                  'Driver Captain',
-                                  style: TextStyle(
+                                  _nameController.text.trim().isNotEmpty
+                                      ? _nameController.text.trim()
+                                      : 'Driver',
+                                  style: const TextStyle(
                                     color: textMain,
                                     fontSize: 16,
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
-                                SizedBox(width: 5),
-                                Icon(
+                                const SizedBox(width: 5),
+                                const Icon(
                                   Icons.verified_rounded,
                                   color: Color(0xFF0284C7),
                                   size: 18,
@@ -750,7 +1040,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                         width: double.infinity,
                         height: 42,
                         child: ElevatedButton(
-                          onPressed: _saveProfile,
+                          onPressed: _isSaving ? null : _saveProfile,
                           style: ElevatedButton.styleFrom(
                             backgroundColor: primaryColor,
                             foregroundColor: Colors.white,
@@ -759,13 +1049,22 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                               borderRadius: BorderRadius.circular(8),
                             ),
                           ),
-                          child: const Text(
-                            'Save Changes',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
+                          child: _isSaving
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text(
+                                  'Save Changes',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
                         ),
                       ),
                       const SizedBox(height: 24),

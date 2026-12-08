@@ -205,29 +205,34 @@ class _TermsConditionsScreenState extends State<TermsConditionsScreen>
       children: [
         _buildHeaderCard(
           title: 'Driver Privacy & Data Policy',
-          version: 'Confidential & Encrypted',
+          version: 'Effective December 2026 • CarrierDirect',
           icon: Icons.shield_rounded,
         ),
         const SizedBox(height: 14),
         _buildSectionCard(
           number: '1',
           title: 'Location & Telematics Tracking',
-          body: 'We collect real-time background and foreground GPS location data exclusively during active dispatches and on-duty driving shifts to provide shippers with live freight ETA, route monitoring, and emergency roadside response.',
+          body: 'We collect foreground and background GPS location data (including speed, heading, and timestamps) exclusively during active dispatches and on-duty shifts to provide shippers and dispatchers with live freight ETA, turn-by-turn routing via Google Maps, and roadside safety support.',
         ),
         _buildSectionCard(
           number: '2',
-          title: 'Document & Photo Storage',
-          body: 'Driver identification photos, CDL scans, medical cards, and POD document photos are encrypted using AES-256 and stored in compliance with federal freight record-keeping standards.',
+          title: 'Driver Credentials, POD & Media Access',
+          body: 'Camera and photo/file library access are used solely when you upload compliance documents (CDL, DOT Medical Card, Fleet Insurance), profile photos, or Proof of Delivery (POD) photos and recipient signatures. Uploaded records are transmitted over HTTPS and stored securely.',
         ),
         _buildSectionCard(
           number: '3',
-          title: 'Information Sharing',
-          body: 'Your location and contact number are only shared with authorized dispatchers and the recipient customer during active shipment deliveries. We never sell driver personal information to third-party advertisers.',
+          title: 'Notifications & Device Identifiers',
+          body: 'We collect your Firebase Cloud Messaging (FCM) device token and platform version to deliver real-time load assignments, handover OTP alerts, and dispatch messages. You can manage push notifications anytime in App Settings.',
         ),
         _buildSectionCard(
           number: '4',
-          title: 'Data Retention & Deletion',
-          body: 'DOT compliance records and shipment invoices are retained for the statutory period required by transportation authorities. You may request account deactivation and personal data deletion via Support.',
+          title: 'Information Sharing',
+          body: 'Your live shipment location, name, and contact details are shared only with authorized fleet dispatchers and relevant shipment participants during active deliveries. We never sell driver personal data to third-party advertisers.',
+        ),
+        _buildSectionCard(
+          number: '5',
+          title: 'Data Retention, Deletion & Contact',
+          body: 'Compliance records and completed shipment logs are retained only as required by freight regulations and operational auditing. You may request access, correction, or deletion of your account data by contacting support@carrierdirect.com.',
         ),
         const SizedBox(height: 16),
       ],

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../app/config/api_config.dart';
+import '../../app/config/app_config.dart';
 import '../constants/app_constants.dart';
 import '../storage/secure_storage.dart';
 import 'api_exception.dart';
@@ -23,10 +24,10 @@ class ApiClient {
   }
 
   Future<Map<String, String>> _headers([String? token]) async {
-    final headers = {
+    final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'application/json',
-      'ngrok-skip-browser-warning': 'true',
+      ...AppConfig.devHeaders,
     };
     final effectiveToken =
         token ?? await _secureStorage.read(AppConstants.keyAuthToken);

@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/constants/api_constants.dart';
 import '../core/constants/app_constants.dart';
+import '../core/storage/local_storage.dart';
 import '../core/storage/secure_storage.dart';
 import '../features/trips/data/models/shipment_item_model.dart';
 import 'location_service.dart';
@@ -15,7 +16,20 @@ class OrderGpsTrackerService {
   static final OrderGpsTrackerService _instance =
       OrderGpsTrackerService._internal();
   factory OrderGpsTrackerService() => _instance;
-  OrderGpsTrackerService._internal();
+  OrderGpsTrackerService._internal()
+    : _localStorage = LocalStorage(),
+      _secureStorage = SecureStorage();
+
+  /// Creates an isolated instance for testing persistence across restarts.
+  @visibleForTesting
+  OrderGpsTrackerService.testing({
+    ILocalStorage? localStorage,
+    ISecureStorage? secureStorage,
+  }) : _localStorage = localStorage ?? LocalStorage(),
+       _secureStorage = secureStorage ?? SecureStorage();
+
+  final ILocalStorage _localStorage;
+  final ISecureStorage _secureStorage;
 
   static const String _storageKeyActiveShipment = 'cd_active_tracked_shipment';
   static const String _storageKeyOfflineQueue = 'cd_offline_gps_queue';
@@ -198,10 +212,12 @@ class OrderGpsTrackerService {
     _activeShipment = null;
     isTrackingNotifier.value = false;
     isGpsDisabledNotifier.value = false;
-    SecureStorage().delete(_storageKeyActiveShipment);
+    _localStorage.remove(_storageKeyActiveShipment);
+    _secureStorage.delete(_storageKeyActiveShipment);
     if (clearQueue) {
       _offlineQueue.clear();
-      SecureStorage().delete(_storageKeyOfflineQueue);
+      _localStorage.remove(_storageKeyOfflineQueue);
+      _secureStorage.delete(_storageKeyOfflineQueue);
     }
   }
 
@@ -227,7 +243,9 @@ class OrderGpsTrackerService {
       }
 
       // Check persisted active shipment ID or find any active inProgress shipment
-      final savedId = await SecureStorage().read(_storageKeyActiveShipment);
+      final savedId =
+          await _localStorage.getString(_storageKeyActiveShipment) ??
+          await _secureStorage.read(_storageKeyActiveShipment);
       ShipmentItem? target;
 
       if (savedId != null && savedId.isNotEmpty) {
@@ -259,7 +277,7 @@ class OrderGpsTrackerService {
           ? shipment.dbId.trim()
           : shipment.id.trim();
       if (key.isNotEmpty) {
-        await SecureStorage().write(_storageKeyActiveShipment, key);
+        await _localStorage.setString(_storageKeyActiveShipment, key);
       }
     } catch (_) {}
   }
@@ -279,17 +297,22 @@ class OrderGpsTrackerService {
       _offlineQueue.removeAt(0);
     }
     try {
-      await SecureStorage().write(
+      await _localStorage.setString(
         _storageKeyOfflineQueue,
         jsonEncode(_offlineQueue),
       );
     } catch (_) {}
   }
 
+  @visibleForTesting
+  Future<void> restoreOfflineQueueForTesting() => _restoreOfflineQueue();
+
   Future<void> _restoreOfflineQueue() async {
     if (_offlineQueue.isNotEmpty) return;
     try {
-      final raw = await SecureStorage().read(_storageKeyOfflineQueue);
+      final raw =
+          await _localStorage.getString(_storageKeyOfflineQueue) ??
+          await _secureStorage.read(_storageKeyOfflineQueue);
       if (raw != null && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
@@ -305,7 +328,9 @@ class OrderGpsTrackerService {
 
   Future<int?> _resolveAuthenticatedDriverId() async {
     try {
-      final rawUser = await SecureStorage().read(AppConstants.keyUserData);
+      final rawUser =
+          await _secureStorage.read(AppConstants.keyUserData) ??
+          await _localStorage.getString(AppConstants.keyUserData);
       if (rawUser != null && rawUser.isNotEmpty) {
         final map = jsonDecode(rawUser);
         if (map is Map && map['id'] != null) {
@@ -320,7 +345,7 @@ class OrderGpsTrackerService {
   Future<void> _notifyGpsSignalStatus({required bool isAvailable}) async {
     if (_activeShipment == null) return;
     try {
-      final token = await SecureStorage().read(AppConstants.keyAuthToken);
+      final token = await _secureStorage.read(AppConstants.keyAuthToken);
       if (token == null || token.isEmpty) return;
 
       final rawDbId = _activeShipment!.dbId.trim();
@@ -375,7 +400,7 @@ class OrderGpsTrackerService {
     Map<String, dynamic>? payload;
 
     try {
-      final token = await SecureStorage().read(AppConstants.keyAuthToken);
+      final token = await _secureStorage.read(AppConstants.keyAuthToken);
       if (token == null || token.isEmpty) {
         return false;
       }
@@ -430,7 +455,8 @@ class OrderGpsTrackerService {
       if (response.statusCode >= 200 && response.statusCode < 300) {
         if (_offlineQueue.isNotEmpty) {
           _offlineQueue.clear();
-          await SecureStorage().delete(_storageKeyOfflineQueue);
+          await _localStorage.remove(_storageKeyOfflineQueue);
+          await _secureStorage.delete(_storageKeyOfflineQueue);
         }
         return true;
       } else if (response.statusCode == 403 || response.statusCode == 404) {

@@ -10,19 +10,26 @@ import '../../../../core/constants/app_constants.dart';
 import '../../../../core/routes/app_routes.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
+import '../../../../core/utils/driver_verification_guard.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../../shared/utils/logout_helper.dart';
+import '../../data/models/driver_verification_info.dart';
 import '../widgets/document_verification_modal.dart';
 
+typedef VerificationHttpGet =
+    Future<http.Response> Function(Uri uri, Map<String, String> headers);
+
 class AdminApprovalScreen extends StatefulWidget {
-  const AdminApprovalScreen({super.key});
+  @visibleForTesting
+  final VerificationHttpGet? httpGet;
+
+  const AdminApprovalScreen({super.key, this.httpGet});
 
   @override
   State<AdminApprovalScreen> createState() => _AdminApprovalScreenState();
 }
 
 class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
-  // Brand Color Tokens
   static const Color primaryOrange = Color(0xFFFF4A1F);
 
   static const Color slate900 = Color(0xFF0F172A);
@@ -31,20 +38,14 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
   static const Color slate500 = Color(0xFF64748B);
   static const Color slate400 = Color(0xFF94A3B8);
 
+  bool _isInitialLoading = true;
   bool _isCheckingStatus = false;
-  String _verificationStatus =
-      'under_review'; // 'under_review', 'pending', 'rejected', 'verified'
-  String? _rejectionReason;
-
-  String _driverName = 'Driver Captain';
-  String _driverMode = 'Company Driver';
-  String _licenseClass = 'Class A CDL';
-
-  bool _hasLicenseFront = true;
-  bool _hasLicenseBack = true;
-  bool _hasMedicalCard = false;
-  bool _hasInsurance = false;
+  String? _loadError;
+  DriverVerificationInfo? _info;
   Timer? _approvalPollTimer;
+
+  VerificationHttpGet get _httpGet =>
+      widget.httpGet ?? (uri, headers) => http.get(uri, headers: headers);
 
   @override
   void initState() {
@@ -59,83 +60,52 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
       ),
     );
 
-    _fetchCurrentStatus();
-    _startApprovalPoller();
+    _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    await _hydrateFromCache();
+    if (mounted && await DocumentVerificationModal.hasPendingCameraRecovery()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _openUpdateModal();
+        }
+      });
+    }
+    await _fetchCurrentStatus();
+    if (mounted) {
+      _startApprovalPoller();
+    }
+  }
+
+  Future<void> _hydrateFromCache() async {
+    try {
+      final raw = await LocalStorage().getString(AppConstants.keyUserData);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final cachedInfo = DriverVerificationInfo.fromPayloads(
+          profilePayload: Map<String, dynamic>.from(decoded),
+        );
+        if (mounted && _info == null) {
+          setState(() {
+            _info = cachedInfo;
+            _isInitialLoading = false;
+          });
+        }
+      }
+    } catch (_) {}
   }
 
   void _startApprovalPoller() {
     _approvalPollTimer?.cancel();
-    _approvalPollTimer = Timer.periodic(const Duration(milliseconds: 2000), (
-      timer,
-    ) {
+    _approvalPollTimer = Timer.periodic(const Duration(seconds: 15), (timer) {
       if (!mounted) {
         timer.cancel();
         return;
       }
-      _checkStatusSilently();
+      _fetchCurrentStatus(silent: true);
     });
-  }
-
-  Future<void> _checkStatusSilently() async {
-    try {
-      final token = await _getAuthToken();
-      if (token == null) return;
-
-      final uri = Uri.parse(
-        '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
-      );
-      final res = await http
-          .get(
-            uri,
-            headers: {
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-              'ngrok-skip-browser-warning': 'true',
-            },
-          )
-          .timeout(const Duration(seconds: 6));
-
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body);
-        final data = body['data'] as Map<String, dynamic>? ?? {};
-
-        final verificationMap =
-            data['verification'] as Map<String, dynamic>? ?? {};
-        final isVerified =
-            data['is_verified'] == true ||
-            verificationMap['is_verified'] == true;
-        final status =
-            (data['verification_status'] ?? verificationMap['status'] ?? '')
-                .toString()
-                .toLowerCase();
-        final reason =
-            data['rejection_reason']?.toString() ??
-            verificationMap['rejection_reason']?.toString();
-
-        if (isVerified || status == 'verified' || status == 'approved') {
-          _approvalPollTimer?.cancel();
-          if (mounted) {
-            setState(() {
-              _verificationStatus = 'verified';
-            });
-            Navigator.of(context)
-                .pushNamedAndRemoveUntil(AppRoutes.dashboard, (route) => false);
-          }
-        } else if (status == 'rejected' && _verificationStatus != 'rejected') {
-          if (mounted) {
-            setState(() {
-              _verificationStatus = 'rejected';
-              _rejectionReason = reason;
-            });
-            AppToast.error(
-              context,
-              'Verification needs attention: ${reason ?? "Please review and re-submit your documents."}',
-              title: 'Action Required',
-            );
-          }
-        }
-      }
-    } catch (_) {}
   }
 
   @override
@@ -154,123 +124,179 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
     return null;
   }
 
-  Future<void> _fetchCurrentStatus({bool showFeedbackToast = false}) async {
-    setState(() => _isCheckingStatus = true);
+  Future<Map<String, dynamic>?> _getJsonMap(
+    String endpoint,
+    String token, {
+    required Duration timeout,
+  }) async {
+    final uri = Uri.parse('${ApiConstants.baseUrl}$endpoint');
+    final res = await _httpGet(uri, {
+      'Accept': 'application/json',
+      'Authorization': 'Bearer $token',
+    }).timeout(timeout);
+
+    if (res.statusCode == 401) {
+      throw const _UnauthorizedException();
+    }
+    if (res.statusCode == 200 && res.body.isNotEmpty) {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        final inner = decoded['data'];
+        if (inner is Map<String, dynamic>) return inner;
+        if (inner is Map) return Map<String, dynamic>.from(inner);
+        return decoded;
+      }
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    }
+    return null;
+  }
+
+  Future<void> _fetchCurrentStatus({
+    bool showFeedbackToast = false,
+    bool silent = false,
+  }) async {
+    if (!silent && mounted) {
+      setState(() {
+        _isCheckingStatus = true;
+        _loadError = null;
+      });
+    }
 
     try {
       final token = await _getAuthToken();
       if (token == null) {
-        setState(() => _isCheckingStatus = false);
+        if (mounted) {
+          setState(() {
+            _isInitialLoading = false;
+            _isCheckingStatus = false;
+          });
+          Navigator.of(context)
+              .pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
+        }
         return;
       }
 
-      final uri = Uri.parse(
-        '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
-      );
-      final res = await http
-          .get(
-            uri,
-            headers: {
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-          )
-          .timeout(const Duration(seconds: 10));
+      final timeout = Duration(seconds: silent ? 6 : 10);
+      Map<String, dynamic>? verificationPayload;
+      Map<String, dynamic>? profilePayload;
+      bool unauthorized = false;
 
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body);
-        final data = body['data'] as Map<String, dynamic>? ?? {};
+      await Future.wait([
+        _getJsonMap(ApiConstants.verificationStatus, token, timeout: timeout)
+            .then((value) => verificationPayload = value)
+            .catchError((Object err) {
+              if (err is _UnauthorizedException) unauthorized = true;
+              return null;
+            }),
+        _getJsonMap(ApiConstants.driverProfile, token, timeout: timeout)
+            .then((value) => profilePayload = value)
+            .catchError((Object err) {
+              if (err is _UnauthorizedException) unauthorized = true;
+              return null;
+            }),
+      ]);
 
-        final verificationMap =
-            data['verification'] as Map<String, dynamic>? ?? {};
-        final isVerified =
-            data['is_verified'] == true ||
-            verificationMap['is_verified'] == true;
-        final status =
-            (data['verification_status'] ??
-                    verificationMap['status'] ??
-                    'under_review')
-                .toString()
-                .toLowerCase();
-        final reason =
-            data['rejection_reason']?.toString() ??
-            verificationMap['rejection_reason']?.toString();
+      if (unauthorized) {
+        _approvalPollTimer?.cancel();
+        if (mounted) {
+          Navigator.of(context)
+              .pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
+        }
+        return;
+      }
 
-        final name =
-            data['name']?.toString() ?? data['full_name']?.toString() ?? '';
-
-        final details = data['driver_details'] as Map<String, dynamic>? ?? {};
-        final creds = data['credentials'] as Map<String, dynamic>? ?? {};
-
-        final licenseFront =
-            creds['license_front'] ?? creds['license_document'];
-        final licenseBack =
-            creds['license_back'] ?? creds['license_back_document'];
-        final medCard = creds['medical_card'] ?? creds['medical_card_document'];
-        final insurance = creds['insurance'] ?? creds['insurance_document'];
-
+      if (verificationPayload == null && profilePayload == null) {
         if (mounted) {
           setState(() {
-            _verificationStatus = status;
-            _rejectionReason = reason;
-
-            if (name.isNotEmpty) _driverName = name;
-
-            if (details['driver_mode'] != null) {
-              _driverMode = details['driver_mode'].toString();
-            }
-            if (details['license_class'] != null) {
-              _licenseClass = details['license_class'].toString();
-            }
-
-            _hasLicenseFront =
-                licenseFront != null && licenseFront.toString().isNotEmpty;
-            _hasLicenseBack =
-                licenseBack != null && licenseBack.toString().isNotEmpty;
-            _hasMedicalCard = medCard != null && medCard.toString().isNotEmpty;
-            _hasInsurance =
-                insurance != null && insurance.toString().isNotEmpty;
-
+            _isInitialLoading = false;
             _isCheckingStatus = false;
+            if (!silent) {
+              _loadError =
+                  'Unable to refresh live verification status. Pull down or tap Check Approval Status to retry.';
+            }
           });
-
-          // If Admin has approved the driver!
-          if (isVerified || status == 'verified' || status == 'approved') {
-            Navigator.of(context)
-                .pushNamedAndRemoveUntil(AppRoutes.dashboard, (route) => false);
-            return;
-          }
-
-          if (showFeedbackToast) {
-            AppToast.info(
-              context,
-              status == 'rejected'
-                  ? 'Verification needs attention. Please review and re-submit.'
-                  : 'Profile is still under review by Admin. Please check back shortly.',
-              title: 'Status Checked',
-            );
-          }
         }
-      } else {
-        if (mounted) setState(() => _isCheckingStatus = false);
+        return;
+      }
+
+      final prevStatus = _info?.status;
+      final nextInfo = DriverVerificationInfo.fromPayloads(
+        verificationPayload: verificationPayload,
+        profilePayload: profilePayload,
+      );
+
+      await DriverVerificationGuard.syncCachedVerification(
+        isVerified: nextInfo.isVerified,
+        status: nextInfo.status,
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _info = nextInfo;
+        _isInitialLoading = false;
+        _isCheckingStatus = false;
+        _loadError = null;
+      });
+
+      if (nextInfo.isVerified) {
+        _approvalPollTimer?.cancel();
+        Navigator.of(context)
+            .pushNamedAndRemoveUntil(AppRoutes.dashboard, (route) => false);
+        return;
+      }
+
+      if (silent && nextInfo.isRejected && prevStatus != nextInfo.status) {
+        AppToast.error(
+          context,
+          nextInfo.rejectionReason ??
+              'Please review and re-submit your documents.',
+          title: 'Action Required',
+        );
+      } else if (showFeedbackToast) {
+        AppToast.info(
+          context,
+          nextInfo.isRejected
+              ? 'Verification needs attention. Please review and re-submit.'
+              : nextInfo.description,
+          title: 'Status Checked',
+        );
       }
     } catch (_) {
-      if (mounted) setState(() => _isCheckingStatus = false);
+      if (mounted) {
+        setState(() {
+          _isInitialLoading = false;
+          _isCheckingStatus = false;
+          if (!silent) {
+            _loadError =
+                'Unable to reach verification server. Please check your connection.';
+          }
+        });
+      }
     }
   }
 
-  void _openUpdateModal() {
-    DocumentVerificationModal.show(
-      context,
-      onVerificationComplete: () {
-        _fetchCurrentStatus(showFeedbackToast: true);
-      },
-    );
+  Future<void> _openUpdateModal() async {
+    _approvalPollTimer?.cancel();
+    try {
+      await DocumentVerificationModal.show(
+        context,
+        onVerificationComplete: () {
+          _fetchCurrentStatus(showFeedbackToast: true);
+        },
+      );
+    } finally {
+      if (mounted) {
+        _startApprovalPoller();
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isRejected = _verificationStatus == 'rejected';
+    final info = _info;
+    final isRejected = info?.isRejected ?? false;
 
     return PopScope(
       canPop: false,
@@ -282,6 +308,7 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
           scrolledUnderElevation: 0,
           automaticallyImplyLeading: false,
           centerTitle: false,
+          toolbarHeight: 62,
           systemOverlayStyle: const SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
             statusBarIconBrightness: Brightness.dark,
@@ -291,19 +318,45 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
             preferredSize: const Size.fromHeight(1),
             child: Container(color: const Color(0xFFE2E8F0), height: 1),
           ),
-          title: Image.asset(
-            'assets/images/Logo.png',
-            height: 28,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => const Text(
-              'CarrierDirect',
-              style: TextStyle(
-                color: slate900,
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -0.3,
+          title: Row(
+            children: [
+              _buildHeaderAvatar(info?.avatarUrl),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      (info?.driverName.isNotEmpty ?? false)
+                          ? info!.driverName
+                          : 'Driver Account',
+                      style: const TextStyle(
+                        color: slate900,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.2,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      (info?.subtitleSummary.isNotEmpty ?? false)
+                          ? info!.subtitleSummary
+                          : 'Account Verification',
+                      style: const TextStyle(
+                        color: slate500,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
           actions: [
             IconButton(
@@ -314,750 +367,463 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
           ],
         ),
         body: SafeArea(
-          child: RefreshIndicator(
-            color: primaryOrange,
-            onRefresh: () => _fetchCurrentStatus(showFeedbackToast: true),
-            child: SingleChildScrollView(
-              physics: const AlwaysScrollableScrollPhysics(
-                parent: BouncingScrollPhysics(),
-              ),
-              padding: const EdgeInsets.symmetric(
-                horizontal: 16.0,
-                vertical: 16.0,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // 1. Premium Elevated Status Hero Card
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 24,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(5.0),
-                      border: Border.all(
-                        color: const Color(0xFFE2E8F0),
-                        width: 1,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF0F172A)
-                              .withValues(alpha: 0.05),
-                          blurRadius: 18,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        // Static Hero Badge (No pulsing/vibrating)
-                        Stack(
-                          alignment: Alignment.center,
+          child: Column(
+            children: [
+              if (_isCheckingStatus)
+                const LinearProgressIndicator(
+                  minHeight: 2.5,
+                  color: primaryOrange,
+                  backgroundColor: Color(0xFFFFEDD5),
+                ),
+              Expanded(
+                child: _isInitialLoading && info == null
+                    ? const Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            // Mid soft ring
-                            Container(
-                              width: 78,
-                              height: 78,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isRejected
-                                    ? const Color(0xFFFEE2E2)
-                                    : const Color(0xFFFFF7ED),
-                                border: Border.all(
-                                  color: isRejected
-                                      ? const Color(0xFFFECACA)
-                                      : const Color(0xFFFFEDD5),
-                                  width: 2,
-                                ),
-                              ),
-                            ),
-                            // Core Vibrant Gradient Badge
-                            Container(
-                              width: 60,
-                              height: 60,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: isRejected
-                                      ? [
-                                          const Color(0xFFEF4444),
-                                          const Color(0xFFDC2626),
-                                        ]
-                                      : [
-                                          const Color(0xFFFF6D3B),
-                                          const Color(0xFFFF4A1F),
-                                        ],
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color:
-                                        (isRejected
-                                                ? const Color(0xFFDC2626)
-                                                : const Color(0xFFFF4A1F))
-                                            .withValues(alpha: 0.28),
-                                    blurRadius: 10,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: Center(
-                                child: Icon(
-                                  isRejected
-                                      ? Icons.warning_amber_rounded
-                                      : Icons.shield_outlined,
-                                  size: 30,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 18),
-
-                        // Live Status Pill with Static Dot
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 13,
-                            vertical: 5.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isRejected
-                                ? const Color(0xFFFEF2F2)
-                                : const Color(0xFFFFFBEB),
-                            borderRadius: BorderRadius.circular(5.0),
-                            border: Border.all(
-                              color: isRejected
-                                  ? const Color(0xFFFECACA)
-                                  : const Color(0xFFFDE68A),
-                              width: 1.2,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 7.5,
-                                height: 7.5,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: isRejected
-                                      ? const Color(0xFFDC2626)
-                                      : const Color(0xFFD97706),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                isRejected
-                                    ? 'ACTION REQUIRED'
-                                    : 'UNDER ADMIN REVIEW',
-                                style: TextStyle(
-                                  color: isRejected
-                                      ? const Color(0xFF991B1B)
-                                      : const Color(0xFF92400E),
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 0.7,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-
-                        // Title & Subtitle
-                        Text(
-                          isRejected
-                              ? 'Application Needs Revision'
-                              : 'Verification Under Review',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: slate900,
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -0.4,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          isRejected
-                              ? 'Admin compliance team requested revisions for your submitted documents. Please update and re-submit.'
-                              : 'Your driver credentials & compliance files have been received. Our safety team is verifying your records before activating live dispatch access.',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: slate600,
-                            fontSize: 12.5,
-                            height: 1.5,
-                          ),
-                        ),
-
-                        // Driver Profile Mini Dossier Card
-                        Container(
-                          margin: const EdgeInsets.only(top: 18),
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFF8FAFC),
-                            borderRadius: BorderRadius.circular(5.0),
-                            border: Border.all(color: const Color(0xFFE2E8F0)),
-                          ),
-                          child: Row(
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(5.0),
-                                child: Image.asset(
-                                  'assets/images/driver_avatar.png',
-                                  width: 40,
-                                  height: 40,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, _, _) => Container(
-                                    width: 40,
-                                    height: 40,
-                                    color: primaryOrange.withValues(
-                                      alpha: 0.15,
-                                    ),
-                                    child: const Icon(
-                                      Icons.person,
-                                      color: primaryOrange,
-                                      size: 22,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      _driverName,
-                                      style: const TextStyle(
-                                        color: slate900,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      '$_licenseClass • $_driverMode',
-                                      style: const TextStyle(
-                                        color: slate500,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(5.0),
-                                  border: Border.all(
-                                    color: const Color(0xFFE2E8F0),
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      isRejected
-                                          ? Icons.error_rounded
-                                          : Icons.hourglass_bottom_rounded,
-                                      size: 12,
-                                      color: isRejected
-                                          ? const Color(0xFFDC2626)
-                                          : const Color(0xFFD97706),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      isRejected ? 'Needs Fix' : 'Pending',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.bold,
-                                        color: isRejected
-                                            ? const Color(0xFF991B1B)
-                                            : const Color(0xFF92400E),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Rejection Notice Alert (if rejected)
-                  if (isRejected &&
-                      _rejectionReason != null &&
-                      _rejectionReason!.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFEF2F2),
-                        borderRadius: BorderRadius.circular(5.0),
-                        border: Border.all(color: const Color(0xFFFECACA)),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Icon(
-                            Icons.error_outline_rounded,
-                            color: Color(0xFFDC2626),
-                            size: 20,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Feedback From Compliance Team',
-                                  style: TextStyle(
-                                    color: Color(0xFF991B1B),
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  _rejectionReason!,
-                                  style: const TextStyle(
-                                    color: Color(0xFFB91C1C),
-                                    fontSize: 12,
-                                    height: 1.4,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-
-                  const SizedBox(height: 16),
-
-                  // 2. Compliance Pipeline Tracker Card
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(5.0),
-                      border: Border.all(color: const Color(0xFFE2E8F0)),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF0F172A)
-                              .withValues(alpha: 0.03),
-                          blurRadius: 10,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Row(
-                              children: [
-                                Icon(
-                                  Icons.alt_route_rounded,
-                                  size: 16,
-                                  color: primaryOrange,
-                                ),
-                                SizedBox(width: 6),
-                                Text(
-                                  'Verification Pipeline',
-                                  style: TextStyle(
-                                    color: slate900,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: -0.2,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFFFF7ED),
-                                borderRadius: BorderRadius.circular(5.0),
-                              ),
-                              child: const Text(
-                                'Step 3 of 4',
-                                style: TextStyle(
-                                  color: primaryOrange,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 16),
-                        _buildPipelineStep(
-                          stepNumber: 1,
-                          title: 'Driver Profile & Identity',
-                          subtitle:
-                              'Personal details and verified contact info',
-                          status: _PipelineStepStatus.completed,
-                        ),
-                        _buildPipelineConnector(isCompleted: true),
-                        _buildPipelineStep(
-                          stepNumber: 2,
-                          title: 'Commercial Credentials',
-                          subtitle: '$_licenseClass & vehicle specifications',
-                          status: _PipelineStepStatus.completed,
-                        ),
-                        _buildPipelineConnector(isCompleted: false),
-                        _buildPipelineStep(
-                          stepNumber: 3,
-                          title: 'Admin Compliance & DOT Review',
-                          subtitle: isRejected
-                              ? 'Attention required from driver'
-                              : 'Under active review by safety officer',
-                          status: isRejected
-                              ? _PipelineStepStatus.alert
-                              : _PipelineStepStatus.inProgress,
-                        ),
-                        _buildPipelineConnector(isCompleted: false),
-                        _buildPipelineStep(
-                          stepNumber: 4,
-                          title: 'Dispatch Access & Load Board',
-                          subtitle: 'Unlocks full loads, live routes & chat',
-                          status: _PipelineStepStatus.locked,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  // 3. Submitted Documents Dossier Card
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(5.0),
-                      border: Border.all(color: const Color(0xFFE2E8F0)),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF0F172A)
-                              .withValues(alpha: 0.03),
-                          blurRadius: 10,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Row(
-                          children: [
-                            Icon(
-                              Icons.folder_copy_outlined,
-                              size: 16,
-                              color: primaryOrange,
-                            ),
-                            SizedBox(width: 6),
+                            CircularProgressIndicator(color: primaryOrange),
+                            SizedBox(height: 12),
                             Text(
-                              'Submitted Credentials Dossier',
+                              'Loading live verification status...',
                               style: TextStyle(
-                                color: slate900,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.2,
+                                color: slate600,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 14),
-                        _buildDocumentTile(
-                          icon: Icons.badge_outlined,
-                          title: 'Driving License (Front)',
-                          subtitle: 'Commercial driver photo license',
-                          isUploaded: _hasLicenseFront,
-                          isRequired: true,
-                        ),
-                        const SizedBox(height: 10),
-                        _buildDocumentTile(
-                          icon: Icons.qr_code_scanner_rounded,
-                          title: 'Driving License (Back)',
-                          subtitle: 'Barcode & endorsement verification',
-                          isUploaded: _hasLicenseBack,
-                          isRequired: true,
-                        ),
-                        const SizedBox(height: 10),
-                        _buildDocumentTile(
-                          icon: Icons.medical_services_outlined,
-                          title: 'DOT Medical Certificate',
-                          subtitle: 'Medical Examiner card compliance',
-                          isUploaded: _hasMedicalCard,
-                          isRequired: false,
-                        ),
-                        const SizedBox(height: 10),
-                        _buildDocumentTile(
-                          icon: Icons.shield_outlined,
-                          title: 'Commercial Insurance',
-                          subtitle: 'Certificate of liability coverage',
-                          isUploaded: _hasInsurance,
-                          isRequired: false,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  // 4. Fast-Track SLA Information Card
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFEFF6FF),
-                      borderRadius: BorderRadius.circular(5.0),
-                      border: Border.all(color: const Color(0xFFBFDBFE)),
-                    ),
-                    child: const Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(
-                          Icons.bolt_rounded,
-                          color: Color(0xFF2563EB),
-                          size: 18,
-                        ),
-                        SizedBox(width: 10),
-                        Expanded(
+                      )
+                    : RefreshIndicator(
+                        color: primaryOrange,
+                        onRefresh: () =>
+                            _fetchCurrentStatus(showFeedbackToast: true),
+                        child: SingleChildScrollView(
+                          physics: const AlwaysScrollableScrollPhysics(
+                            parent: BouncingScrollPhysics(),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16.0,
+                            vertical: 16.0,
+                          ),
                           child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Text(
-                                'Fast-Track Turnaround SLA',
-                                style: TextStyle(
-                                  color: Color(0xFF1E40AF),
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              SizedBox(height: 2),
-                              Text(
-                                'Applications are processed continuously during operating hours (Mon–Sat, 7:00 AM – 7:00 PM EST). Typical turnaround is 1–2 hours.',
-                                style: TextStyle(
-                                  color: Color(0xFF1E3A8A),
-                                  fontSize: 11,
-                                  height: 1.4,
-                                ),
-                              ),
+                              if (_loadError != null) ...[
+                                _buildErrorBanner(_loadError!),
+                                const SizedBox(height: 12),
+                              ],
+                              _buildHeroCard(info, isRejected),
+                              if (isRejected &&
+                                  info?.rejectionReason != null &&
+                                  info!.rejectionReason!.isNotEmpty) ...[
+                                const SizedBox(height: 14),
+                                _buildRejectionNotice(info.rejectionReason!),
+                              ],
+                              if (info != null && info.steps.isNotEmpty) ...[
+                                const SizedBox(height: 16),
+                                _buildPipelineCard(info),
+                              ],
+                              if (info != null &&
+                                  info.documents.isNotEmpty) ...[
+                                const SizedBox(height: 16),
+                                _buildDocumentsCard(info.documents),
+                              ],
+                              const SizedBox(height: 22),
+                              _buildActionButtons(info),
+                              const SizedBox(height: 14),
                             ],
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 24),
-
-                  // 5. Action Buttons (Elevated & High-End)
-                  Container(
-                    height: 50,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(5.0),
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFFFF5722), Color(0xFFFF3D00)],
                       ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFFFF4A1F)
-                              .withValues(alpha: 0.32),
-                          blurRadius: 14,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                    ),
-                    child: ElevatedButton(
-                      onPressed: _isCheckingStatus
-                          ? null
-                          : () => _fetchCurrentStatus(showFeedbackToast: true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.transparent,
-                        shadowColor: Colors.transparent,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(5.0),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          if (_isCheckingStatus) ...[
-                            const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            const Text(
-                              'Checking Live Status...',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ] else ...[
-                            const Icon(
-                              Icons.refresh_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            const SizedBox(width: 8),
-                            const Text(
-                              'Check Approval Status',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 12),
-
-                  // Secondary Action: Update Profile / Re-upload
-                  SizedBox(
-                    height: 48,
-                    child: OutlinedButton.icon(
-                      onPressed: _openUpdateModal,
-                      icon: const Icon(
-                        Icons.edit_note_rounded,
-                        size: 20,
-                        color: primaryOrange,
-                      ),
-                      label: const Text(
-                        'Update Documents / Profile',
-                        style: TextStyle(
-                          color: slate800,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      style: OutlinedButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        side: const BorderSide(
-                          color: Color(0xFFCBD5E1),
-                          width: 1.2,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(5.0),
-                        ),
-                        elevation: 0,
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  // Logout Link
-                  Center(
-                    child: TextButton.icon(
-                      onPressed: () => LogoutHelper.showLogoutDialog(context),
-                      icon: const Icon(
-                        Icons.logout_rounded,
-                        size: 15,
-                        color: slate500,
-                      ),
-                      label: const Text(
-                        'Sign out of this account',
-                        style: TextStyle(
-                          color: slate500,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 14),
-                ],
               ),
-            ),
+            ],
           ),
         ),
       ),
     );
   }
 
-  // --- Visual Pipeline Step Helpers ---
-  Widget _buildPipelineStep({
-    required int stepNumber,
-    required String title,
-    required String subtitle,
-    required _PipelineStepStatus status,
-  }) {
+  Widget _buildHeaderAvatar(String? avatarUrl) {
+    final fallback = Container(
+      width: 36,
+      height: 36,
+      decoration: BoxDecoration(
+        color: primaryOrange.withValues(alpha: 0.12),
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: primaryOrange.withValues(alpha: 0.25),
+          width: 1,
+        ),
+      ),
+      child: const Icon(Icons.person_rounded, color: primaryOrange, size: 20),
+    );
+    if (avatarUrl == null || avatarUrl.isEmpty) {
+      return fallback;
+    }
+    return ClipOval(
+      child: Image.network(
+        avatarUrl,
+        width: 36,
+        height: 36,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => fallback,
+      ),
+    );
+  }
+
+  Widget _buildErrorBanner(String message) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(5.0),
+        border: Border.all(color: const Color(0xFFFECACA)),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.wifi_off_rounded,
+            color: Color(0xFFDC2626),
+            size: 18,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              message,
+              style: const TextStyle(
+                color: Color(0xFF991B1B),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeroCard(DriverVerificationInfo? info, bool isRejected) {
+    final badgeLabel = info?.badgeLabel ?? 'CHECKING STATUS';
+    final headline = info?.headline ?? 'Checking Verification Status';
+    final description =
+        info?.description ??
+        'Fetching your latest verification and compliance review status.';
+    final isSetupRequired = info?.isSetupRequired ?? false;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(5.0),
+        border: Border.all(color: const Color(0xFFE2E8F0), width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0F172A).withValues(alpha: 0.05),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: 78,
+                height: 78,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isRejected
+                      ? const Color(0xFFFEE2E2)
+                      : const Color(0xFFFFF7ED),
+                  border: Border.all(
+                    color: isRejected
+                        ? const Color(0xFFFECACA)
+                        : const Color(0xFFFFEDD5),
+                    width: 2,
+                  ),
+                ),
+              ),
+              Container(
+                width: 60,
+                height: 60,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: isRejected
+                        ? [
+                            const Color(0xFFEF4444),
+                            const Color(0xFFDC2626),
+                          ]
+                        : [
+                            const Color(0xFFFF6D3B),
+                            const Color(0xFFFF4A1F),
+                          ],
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color:
+                          (isRejected
+                                  ? const Color(0xFFDC2626)
+                                  : const Color(0xFFFF4A1F))
+                              .withValues(alpha: 0.28),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Center(
+                  child: Icon(
+                    isRejected
+                        ? Icons.warning_amber_rounded
+                        : (isSetupRequired
+                              ? Icons.assignment_outlined
+                              : Icons.shield_outlined),
+                    size: 30,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5.5),
+            decoration: BoxDecoration(
+              color: isRejected
+                  ? const Color(0xFFFEF2F2)
+                  : const Color(0xFFFFFBEB),
+              borderRadius: BorderRadius.circular(5.0),
+              border: Border.all(
+                color: isRejected
+                    ? const Color(0xFFFECACA)
+                    : const Color(0xFFFDE68A),
+                width: 1.2,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 7.5,
+                  height: 7.5,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isRejected
+                        ? const Color(0xFFDC2626)
+                        : const Color(0xFFD97706),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  badgeLabel,
+                  style: TextStyle(
+                    color: isRejected
+                        ? const Color(0xFF991B1B)
+                        : const Color(0xFF92400E),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.7,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            headline,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: slate900,
+              fontSize: 21,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.4,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            description,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: slate600,
+              fontSize: 12.5,
+              height: 1.5,
+            ),
+          ),
+          if (info?.submittedAt != null && info!.submittedAt!.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              'Submitted: ${info.submittedAt}',
+              style: const TextStyle(
+                color: slate400,
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRejectionNotice(String reason) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(5.0),
+        border: Border.all(color: const Color(0xFFFECACA)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(
+            Icons.error_outline_rounded,
+            color: Color(0xFFDC2626),
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Feedback From Compliance Team',
+                  style: TextStyle(
+                    color: Color(0xFF991B1B),
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  reason,
+                  style: const TextStyle(
+                    color: Color(0xFFB91C1C),
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPipelineCard(DriverVerificationInfo info) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(5.0),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0F172A).withValues(alpha: 0.03),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.alt_route_rounded, size: 16, color: primaryOrange),
+                  SizedBox(width: 6),
+                  Text(
+                    'Verification Pipeline',
+                    style: TextStyle(
+                      color: slate900,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.2,
+                    ),
+                  ),
+                ],
+              ),
+              if (info.stepProgressLabel.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF7ED),
+                    borderRadius: BorderRadius.circular(5.0),
+                  ),
+                  child: Text(
+                    info.stepProgressLabel,
+                    style: const TextStyle(
+                      color: primaryOrange,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          for (int i = 0; i < info.steps.length; i++) ...[
+            _buildPipelineStep(info.steps[i]),
+            if (i < info.steps.length - 1)
+              _buildPipelineConnector(
+                isCompleted:
+                    info.steps[i].state == VerificationStepState.completed,
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPipelineStep(VerificationPipelineStep step) {
     Color badgeBg;
     Widget iconChild;
 
-    switch (status) {
-      case _PipelineStepStatus.completed:
+    switch (step.state) {
+      case VerificationStepState.completed:
         badgeBg = const Color(0xFF10B981);
         iconChild = const Icon(
           Icons.check_rounded,
           size: 14,
           color: Colors.white,
         );
-        break;
-      case _PipelineStepStatus.inProgress:
+      case VerificationStepState.inProgress:
         badgeBg = const Color(0xFFF59E0B);
         iconChild = const Icon(
           Icons.hourglass_bottom_rounded,
           size: 13,
           color: Colors.white,
         );
-        break;
-      case _PipelineStepStatus.alert:
+      case VerificationStepState.alert:
         badgeBg = const Color(0xFFEF4444);
         iconChild = const Icon(
           Icons.priority_high_rounded,
           size: 14,
           color: Colors.white,
         );
-        break;
-      case _PipelineStepStatus.locked:
+      case VerificationStepState.locked:
         badgeBg = const Color(0xFFCBD5E1);
         iconChild = const Icon(
           Icons.lock_outline_rounded,
           size: 12,
           color: Color(0xFF64748B),
         );
-        break;
     }
 
     return Row(
@@ -1069,7 +835,7 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             color: badgeBg,
-            boxShadow: status == _PipelineStepStatus.inProgress
+            boxShadow: step.state == VerificationStepState.inProgress
                 ? [
                     BoxShadow(
                       color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
@@ -1090,9 +856,9 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                 children: [
                   Expanded(
                     child: Text(
-                      title,
+                      step.title,
                       style: TextStyle(
-                        color: status == _PipelineStepStatus.locked
+                        color: step.state == VerificationStepState.locked
                             ? slate400
                             : slate900,
                         fontSize: 13,
@@ -1100,20 +866,24 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                       ),
                     ),
                   ),
-                  if (status == _PipelineStepStatus.inProgress)
+                  if (step.badgeText != null && step.badgeText!.isNotEmpty)
                     Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 7,
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFFEF3C7),
+                        color: step.state == VerificationStepState.alert
+                            ? const Color(0xFFFEE2E2)
+                            : const Color(0xFFFEF3C7),
                         borderRadius: BorderRadius.circular(5.0),
                       ),
-                      child: const Text(
-                        'Active',
+                      child: Text(
+                        step.badgeText!,
                         style: TextStyle(
-                          color: Color(0xFF92400E),
+                          color: step.state == VerificationStepState.alert
+                              ? const Color(0xFF991B1B)
+                              : const Color(0xFF92400E),
                           fontSize: 9.5,
                           fontWeight: FontWeight.bold,
                         ),
@@ -1121,19 +891,21 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                     ),
                 ],
               ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                style: TextStyle(
-                  color: status == _PipelineStepStatus.alert
-                      ? const Color(0xFFDC2626)
-                      : slate500,
-                  fontSize: 11,
-                  fontWeight: status == _PipelineStepStatus.alert
-                      ? FontWeight.w600
-                      : FontWeight.normal,
+              if (step.subtitle.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  step.subtitle,
+                  style: TextStyle(
+                    color: step.state == VerificationStepState.alert
+                        ? const Color(0xFFDC2626)
+                        : slate500,
+                    fontSize: 11,
+                    fontWeight: step.state == VerificationStepState.alert
+                        ? FontWeight.w600
+                        : FontWeight.normal,
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -1153,20 +925,211 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
     );
   }
 
-  // --- Document Dossier Tile ---
-  Widget _buildDocumentTile({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required bool isUploaded,
-    required bool isRequired,
-  }) {
+  Widget _buildDocumentsCard(List<VerificationDocumentItem> documents) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(5.0),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0F172A).withValues(alpha: 0.03),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.folder_copy_outlined, size: 16, color: primaryOrange),
+              SizedBox(width: 6),
+              Text(
+                'Submitted Credentials Dossier',
+                style: TextStyle(
+                  color: slate900,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.2,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          for (int i = 0; i < documents.length; i++) ...[
+            _buildDocumentTile(documents[i]),
+            if (i < documents.length - 1) const SizedBox(height: 10),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActionButtons(DriverVerificationInfo? info) {
+    final bool needsActionFirst =
+        (info?.isSetupRequired ?? false) || (info?.isRejected ?? false);
+    final String primaryLabel = (info?.isRejected ?? false)
+        ? 'Update & Resubmit Documents'
+        : ((info?.isSetupRequired ?? false)
+              ? 'Complete Verification Setup'
+              : 'Check Approval Status');
+    final IconData primaryIcon = needsActionFirst
+        ? Icons.upload_file_rounded
+        : Icons.refresh_rounded;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 50,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(5.0),
+            gradient: const LinearGradient(
+              colors: [Color(0xFFFF5722), Color(0xFFFF3D00)],
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFFFF4A1F).withValues(alpha: 0.32),
+                blurRadius: 14,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: ElevatedButton(
+            onPressed: needsActionFirst
+                ? _openUpdateModal
+                : (_isCheckingStatus
+                      ? null
+                      : () => _fetchCurrentStatus(showFeedbackToast: true)),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.transparent,
+              shadowColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(5.0),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (!needsActionFirst && _isCheckingStatus) ...[
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  const Text(
+                    'Checking Live Status...',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ] else ...[
+                  Icon(primaryIcon, size: 18, color: Colors.white),
+                  const SizedBox(width: 8),
+                  Text(
+                    primaryLabel,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 48,
+          child: OutlinedButton.icon(
+            onPressed: needsActionFirst
+                ? (_isCheckingStatus
+                      ? null
+                      : () => _fetchCurrentStatus(showFeedbackToast: true))
+                : _openUpdateModal,
+            icon: Icon(
+              needsActionFirst
+                  ? Icons.refresh_rounded
+                  : Icons.edit_note_rounded,
+              size: 20,
+              color: primaryOrange,
+            ),
+            label: Text(
+              needsActionFirst
+                  ? 'Check Approval Status'
+                  : 'Update Documents / Profile',
+              style: const TextStyle(
+                color: slate800,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            style: OutlinedButton.styleFrom(
+              backgroundColor: Colors.white,
+              side: const BorderSide(color: Color(0xFFCBD5E1), width: 1.2),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(5.0),
+              ),
+              elevation: 0,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Center(
+          child: TextButton.icon(
+            onPressed: () => LogoutHelper.showLogoutDialog(context),
+            icon: const Icon(Icons.logout_rounded, size: 15, color: slate500),
+            label: const Text(
+              'Sign out of this account',
+              style: TextStyle(
+                color: slate500,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDocumentTile(VerificationDocumentItem doc) {
+    final bool isOk = doc.isUploaded && !doc.isRejected;
+    final IconData icon;
+    final lowerTitle = doc.title.toLowerCase();
+    if (lowerTitle.contains('back') || lowerTitle.contains('barcode')) {
+      icon = Icons.qr_code_scanner_rounded;
+    } else if (lowerTitle.contains('medical') || lowerTitle.contains('dot')) {
+      icon = Icons.medical_services_outlined;
+    } else if (lowerTitle.contains('insurance')) {
+      icon = Icons.shield_outlined;
+    } else if (lowerTitle.contains('license') || lowerTitle.contains('cdl')) {
+      icon = Icons.badge_outlined;
+    } else {
+      icon = Icons.description_outlined;
+    }
+
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: const Color(0xFFF8FAFC),
         borderRadius: BorderRadius.circular(5.0),
-        border: Border.all(color: const Color(0xFFF1F5F9)),
+        border: Border.all(
+          color: doc.isRejected
+              ? const Color(0xFFFECACA)
+              : const Color(0xFFF1F5F9),
+        ),
       ),
       child: Row(
         children: [
@@ -1174,20 +1137,24 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
             width: 36,
             height: 36,
             decoration: BoxDecoration(
-              color: isUploaded
-                  ? const Color(0xFFF0FDF4)
-                  : const Color(0xFFF1F5F9),
+              color: doc.isRejected
+                  ? const Color(0xFFFEF2F2)
+                  : (isOk ? const Color(0xFFF0FDF4) : const Color(0xFFF1F5F9)),
               borderRadius: BorderRadius.circular(5.0),
               border: Border.all(
-                color: isUploaded
-                    ? const Color(0xFFDCFCE7)
-                    : const Color(0xFFE2E8F0),
+                color: doc.isRejected
+                    ? const Color(0xFFFECACA)
+                    : (isOk
+                          ? const Color(0xFFDCFCE7)
+                          : const Color(0xFFE2E8F0)),
               ),
             ),
             child: Icon(
               icon,
               size: 18,
-              color: isUploaded ? const Color(0xFF16A34A) : slate400,
+              color: doc.isRejected
+                  ? const Color(0xFFDC2626)
+                  : (isOk ? const Color(0xFF16A34A) : slate400),
             ),
           ),
           const SizedBox(width: 12),
@@ -1199,7 +1166,7 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                   children: [
                     Flexible(
                       child: Text(
-                        title,
+                        doc.title,
                         style: const TextStyle(
                           color: slate900,
                           fontSize: 12.5,
@@ -1207,7 +1174,7 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                         ),
                       ),
                     ),
-                    if (isRequired)
+                    if (doc.isRequired)
                       const Text(
                         ' *',
                         style: TextStyle(
@@ -1220,8 +1187,13 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  subtitle,
-                  style: const TextStyle(color: slate500, fontSize: 11),
+                  (doc.note != null && doc.note!.isNotEmpty)
+                      ? doc.note!
+                      : doc.subtitle,
+                  style: TextStyle(
+                    color: doc.isRejected ? const Color(0xFFDC2626) : slate500,
+                    fontSize: 11,
+                  ),
                 ),
               ],
             ),
@@ -1229,36 +1201,46 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: isUploaded
-                  ? const Color(0xFFDCFCE7)
-                  : (isRequired
-                        ? const Color(0xFFFEF2F2)
-                        : const Color(0xFFF1F5F9)),
+              color: doc.isRejected
+                  ? const Color(0xFFFEF2F2)
+                  : (isOk
+                        ? const Color(0xFFDCFCE7)
+                        : (doc.isRequired
+                              ? const Color(0xFFFEF2F2)
+                              : const Color(0xFFF1F5F9))),
               borderRadius: BorderRadius.circular(5.0),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  isUploaded
-                      ? Icons.check_circle_rounded
-                      : (isRequired
-                            ? Icons.error_outline_rounded
-                            : Icons.radio_button_unchecked_rounded),
+                  doc.isRejected
+                      ? Icons.error_outline_rounded
+                      : (isOk
+                            ? Icons.check_circle_rounded
+                            : (doc.isRequired
+                                  ? Icons.error_outline_rounded
+                                  : Icons.radio_button_unchecked_rounded)),
                   size: 12,
-                  color: isUploaded
-                      ? const Color(0xFF15803D)
-                      : (isRequired ? const Color(0xFFDC2626) : slate400),
+                  color: doc.isRejected
+                      ? const Color(0xFFDC2626)
+                      : (isOk
+                            ? const Color(0xFF15803D)
+                            : (doc.isRequired
+                                  ? const Color(0xFFDC2626)
+                                  : slate400)),
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  isUploaded
-                      ? 'Received'
-                      : (isRequired ? 'Required' : 'Optional'),
+                  doc.statusLabel,
                   style: TextStyle(
-                    color: isUploaded
-                        ? const Color(0xFF166534)
-                        : (isRequired ? const Color(0xFF991B1B) : slate500),
+                    color: doc.isRejected
+                        ? const Color(0xFF991B1B)
+                        : (isOk
+                              ? const Color(0xFF166534)
+                              : (doc.isRequired
+                                    ? const Color(0xFF991B1B)
+                                    : slate500)),
                     fontSize: 10,
                     fontWeight: FontWeight.bold,
                   ),
@@ -1272,4 +1254,6 @@ class _AdminApprovalScreenState extends State<AdminApprovalScreen> {
   }
 }
 
-enum _PipelineStepStatus { completed, inProgress, alert, locked }
+class _UnauthorizedException implements Exception {
+  const _UnauthorizedException();
+}

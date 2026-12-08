@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../../../app/theme/app_colors.dart';
@@ -291,7 +292,6 @@ class _TripsScreenState extends State<TripsScreen> {
             headers: {
               'Accept': 'application/json',
               'Authorization': 'Bearer $token',
-              'ngrok-skip-browser-warning': 'true',
             },
           )
           .timeout(const Duration(seconds: 10));
@@ -605,45 +605,46 @@ class _TripsScreenState extends State<TripsScreen> {
                       ),
                     ),
                   ),
-                  // Live Load Board (Coming Soon)
-                  GestureDetector(
-                    onTap: () => ComingSoonModal.show(
-                      context,
-                      featureName: 'Live Load Board & Spot Freight',
-                      description: 'Browse available spot freight, claim priority carrier load routes, and dispatch directly from certified shippers.',
-                      icon: Icons.local_shipping_rounded,
-                    ),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 7,
+                  // Live Load Board (hidden in release builds until backend Load Board API is available)
+                  if (!kReleaseMode)
+                    GestureDetector(
+                      onTap: () => ComingSoonModal.show(
+                        context,
+                        featureName: 'Live Load Board & Spot Freight',
+                        description: 'Browse available spot freight, claim priority carrier load routes, and dispatch directly from certified shippers.',
+                        icon: Icons.local_shipping_rounded,
                       ),
-                      margin: const EdgeInsets.only(right: 8),
-                      decoration: BoxDecoration(
-                        color: AppColors.primaryLight,
-                        borderRadius: BorderRadius.circular(20.0),
-                        border: Border.all(color: const Color(0xFFFFCCBC)),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.local_shipping_rounded,
-                            size: 14,
-                            color: AppColors.primary,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            'Load Board',
-                            style: GoogleFonts.inter(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        margin: const EdgeInsets.only(right: 8),
+                        decoration: BoxDecoration(
+                          color: AppColors.primaryLight,
+                          borderRadius: BorderRadius.circular(20.0),
+                          border: Border.all(color: const Color(0xFFFFCCBC)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.local_shipping_rounded,
+                              size: 14,
                               color: AppColors.primary,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 5),
+                            Text(
+                              'Load Board',
+                              style: GoogleFonts.inter(
+                                color: AppColors.primary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
 
                   // Filter options button
                   GestureDetector(

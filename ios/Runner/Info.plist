@@ -24,6 +24,8 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>GMSApiKey</key>
+	<string>$(GOOGLE_MAPS_API_KEY)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -59,6 +61,20 @@
 	<string>CarrierDirect Driver requires background location access to continuously track active shipments until delivery is completed.</string>
 	<key>NSLocationAlwaysUsageDescription</key>
 	<string>CarrierDirect Driver requires background location access to continuously track active shipments until delivery is completed.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>CarrierDirect Driver requires camera access to capture proof of delivery (POD) documents, recipient signatures, and verification photos.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>CarrierDirect Driver requires photo library access to upload proof of delivery (POD) files, bills of lading, and driver documents.</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>comgooglemaps</string>
+		<string>waze</string>
+		<string>https</string>
+		<string>http</string>
+		<string>tel</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

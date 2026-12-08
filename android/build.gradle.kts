@@ -24,7 +24,7 @@ subprojects {
     if (subproject.name != "app") {
         subproject.afterEvaluate {
             val android = subproject.extensions.findByName("android") as? com.android.build.gradle.BaseExtension
-            android?.compileSdkVersion(36)
+            android?.compileSdkVersion(37)
         }
     }
 }

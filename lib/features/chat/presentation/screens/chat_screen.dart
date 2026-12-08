@@ -182,7 +182,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _messages = List<ChatMessage>.from(_currentChannel.messages);
     _initConversation();
 
-    _pollTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+    _pollTimer = Timer.periodic(const Duration(seconds: 6), (_) {
       _refreshMessagesSilently();
     });
   }
