@@ -24,7 +24,14 @@ import 'edit_profile_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   final bool showBackButton;
-  const ProfileScreen({super.key, this.showBackButton = false});
+  final Future<http.Response> Function(Uri, {Map<String, String>? headers})?
+      httpGet;
+
+  const ProfileScreen({
+    super.key,
+    this.showBackButton = false,
+    this.httpGet,
+  });
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -117,15 +124,13 @@ class _ProfileScreenState extends State<ProfileScreen>
       final uri = Uri.parse(
         '${ApiConstants.baseUrl}${ApiConstants.driverProfile}',
       );
-      final res = await http
-          .get(
-            uri,
-            headers: {
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-          )
-          .timeout(const Duration(seconds: 8));
+      final res = await (widget.httpGet ?? http.get)(
+        uri,
+        headers: {
+          'Accept': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+      ).timeout(const Duration(seconds: 8));
 
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body);
@@ -163,6 +168,31 @@ class _ProfileScreenState extends State<ProfileScreen>
             userMap['rating'];
         final ratingValue = double.tryParse(ratingRaw?.toString() ?? '');
 
+        final stats = asMap(data['stats']);
+        final totalTripsRaw =
+            data['total_trips'] ??
+            data['trips_count'] ??
+            data['completed_trips'] ??
+            details['total_trips'] ??
+            details['trips_count'] ??
+            details['completed_trips'] ??
+            stats['total_trips'] ??
+            stats['completed_trips'];
+        final totalTripsValue = int.tryParse(totalTripsRaw?.toString() ?? '');
+        final yearsRaw =
+            details['years_of_experience'] ??
+            details['experience_years'] ??
+            data['years_of_experience'] ??
+            stats['years'];
+        final yearsValue = num.tryParse(yearsRaw?.toString() ?? '');
+        final completionRaw =
+            data['completion_rate'] ??
+            details['completion_rate'] ??
+            stats['completion_rate'];
+        final completionValue = num.tryParse(
+          completionRaw?.toString().replaceAll('%', '').trim() ?? '',
+        );
+
         final loc =
             details['current_location']?.toString() ??
             personal['current_location']?.toString() ??
@@ -189,9 +219,19 @@ class _ProfileScreenState extends State<ProfileScreen>
             if (phone.isNotEmpty) _phoneNumber = _cleanPhoneNumber(phone);
             if (loc.isNotEmpty) _physicalAddress = loc;
             if (role.isNotEmpty) _driverRole = role;
+            _totalTrips = (totalTripsValue != null && totalTripsValue >= 0)
+                ? '$totalTripsValue'
+                : '0';
             _rating = (ratingValue != null && ratingValue > 0)
                 ? ratingValue.toStringAsFixed(ratingValue % 1 == 0 ? 1 : 2)
-                : 'New';
+                : '0';
+            _yearsExp = (yearsValue != null && yearsValue > 0)
+                ? '$yearsValue'
+                : '0';
+            _completionRate =
+                (completionValue != null && completionValue >= 0)
+                ? '${completionValue % 1 == 0 ? completionValue.toInt() : completionValue}%'
+                : '0%';
             _cdlNumber =
                 (creds['license_number'] ?? details['license_number'])
                     ?.toString();
@@ -267,15 +307,64 @@ class _ProfileScreenState extends State<ProfileScreen>
   }) {
     final bool isAccountVerified = verificationStatus == 'verified';
 
+    String licenseUrl =
+        (creds['license_front'] ??
+                creds['license_document'] ??
+                details['license_document'] ??
+                '')
+            .toString()
+            .trim();
+    String licenseBackUrl =
+        (creds['license_back'] ??
+                creds['license_back_document'] ??
+                details['license_back_document'] ??
+                '')
+            .toString()
+            .trim();
+    String medUrl =
+        (creds['medical_card'] ??
+                creds['medical_card_document'] ??
+                details['medical_card_document'] ??
+                '')
+            .toString()
+            .trim();
+    String insUrl =
+        (creds['insurance'] ??
+                creds['insurance_document'] ??
+                details['insurance_document'] ??
+                '')
+            .toString()
+            .trim();
+
+    String licenseNumber =
+        (creds['license_number'] ?? details['license_number'] ?? '').toString();
+    String licenseExpiry =
+        (creds['license_expiry'] ?? details['license_expiry'] ?? 'On file')
+            .toString();
+    String medNumber =
+        (creds['medical_card_number'] ??
+                details['medical_card_number'] ??
+                '')
+            .toString();
+    String medExpiry =
+        (creds['medical_card_expiry'] ??
+                details['medical_card_expiry'] ??
+                'On file')
+            .toString();
+    String insNumber =
+        (creds['insurance_number'] ?? details['insurance_number'] ?? '')
+            .toString();
+    String insExpiry =
+        (creds['insurance_expiry'] ?? details['insurance_expiry'] ?? 'On file')
+            .toString();
+
     if (data['documents'] is List) {
-      final rawDocs = data['documents'] as List<dynamic>;
-      final List<Map<String, dynamic>> parsed = [];
-      for (final item in rawDocs) {
+      for (final item in data['documents'] as List<dynamic>) {
         if (item is! Map) continue;
         final docMap = Map<String, dynamic>.from(item);
-        final docStatus =
-            (docMap['status'] ?? (isAccountVerified ? 'Verified' : 'Uploaded'))
-                .toString();
+        final keyText =
+            '${docMap['type'] ?? ''} ${docMap['key'] ?? ''} ${docMap['title'] ?? ''} ${docMap['name'] ?? ''}'
+                .toLowerCase();
         final url =
             (docMap['url'] ?? docMap['file_url'] ?? docMap['path'] ?? '')
                 .toString()
@@ -284,134 +373,146 @@ class _ProfileScreenState extends State<ProfileScreen>
             (docMap['back_url'] ?? docMap['back_file_url'] ?? '')
                 .toString()
                 .trim();
-        parsed.add({
-          'title': (docMap['title'] ?? docMap['name'] ?? 'Document')
-              .toString(),
-          'fullTitle':
-              (docMap['full_title'] ??
-                      docMap['title'] ??
-                      docMap['name'] ??
-                      'Driver Document')
-                  .toString(),
-          'icon': Icons.description_outlined,
-          'iconBg': const Color(0xFFEFF6FF),
-          'iconBorder': const Color(0xFFBFDBFE),
-          'iconColor': const Color(0xFF2563EB),
-          'isVerified': docStatus.toLowerCase() == 'verified',
-          'status': docStatus,
-          'number': (docMap['number'] ?? docMap['document_number'] ?? '')
-              .toString(),
-          'expiry': (docMap['expiry'] ?? docMap['expires_at'] ?? 'N/A')
-              .toString(),
-          'hasFrontBack': backUrl.isNotEmpty,
-          'url': url,
-          'backUrl': backUrl,
-        });
+        final numVal =
+            (docMap['number'] ?? docMap['document_number'] ?? '').toString();
+        final expVal =
+            (docMap['expiry'] ?? docMap['expires_at'] ?? '').toString();
+
+        if (keyText.contains('back') &&
+            (keyText.contains('license') || keyText.contains('cdl'))) {
+          if (licenseBackUrl.isEmpty && url.isNotEmpty) licenseBackUrl = url;
+        } else if (keyText.contains('license') || keyText.contains('cdl')) {
+          if (licenseUrl.isEmpty && url.isNotEmpty) licenseUrl = url;
+          if (licenseBackUrl.isEmpty && backUrl.isNotEmpty) {
+            licenseBackUrl = backUrl;
+          }
+          if (licenseNumber.isEmpty && numVal.isNotEmpty) licenseNumber = numVal;
+          if ((licenseExpiry == 'On file' || licenseExpiry.isEmpty) &&
+              expVal.isNotEmpty) {
+            licenseExpiry = expVal;
+          }
+        } else if (keyText.contains('medical')) {
+          if (medUrl.isEmpty && url.isNotEmpty) medUrl = url;
+          if (medNumber.isEmpty && numVal.isNotEmpty) medNumber = numVal;
+          if ((medExpiry == 'On file' || medExpiry.isEmpty) &&
+              expVal.isNotEmpty) {
+            medExpiry = expVal;
+          }
+        } else if (keyText.contains('insurance')) {
+          if (insUrl.isEmpty && url.isNotEmpty) insUrl = url;
+          if (insNumber.isEmpty && numVal.isNotEmpty) insNumber = numVal;
+          if ((insExpiry == 'On file' || insExpiry.isEmpty) &&
+              expVal.isNotEmpty) {
+            insExpiry = expVal;
+          }
+        }
       }
-      return parsed;
     }
 
     final List<Map<String, dynamic>> docs = [];
 
-    final licenseUrl =
-        (creds['license_front'] ??
-                creds['license_document'] ??
-                details['license_document'] ??
-                '')
-            .toString()
-            .trim();
-    final licenseBackUrl =
-        (creds['license_back'] ??
-                creds['license_back_document'] ??
-                details['license_back_document'] ??
-                '')
-            .toString()
-            .trim();
-    if (licenseUrl.isNotEmpty) {
-      docs.add({
-        'title': 'Driver License',
-        'fullTitle': 'Commercial Driver License',
-        'icon': Icons.credit_card_outlined,
-        'iconBg': const Color(0xFFEFF6FF),
-        'iconBorder': const Color(0xFFBFDBFE),
-        'iconColor': const Color(0xFF2563EB),
-        'isVerified': isAccountVerified,
-        'status': isAccountVerified ? 'Verified' : 'Under Review',
-        'number':
-            (creds['license_number'] ?? details['license_number'] ?? '')
-                .toString(),
-        'expiry':
-            (creds['license_expiry'] ?? details['license_expiry'] ?? 'On file')
-                .toString(),
-        'hasFrontBack': licenseBackUrl.isNotEmpty,
-        'url': licenseUrl,
-        'backUrl': licenseBackUrl,
-      });
+    Map<String, dynamic> buildDocEntry({
+      required String title,
+      required String fullTitle,
+      required String subtitleWhenMissing,
+      required bool isRequired,
+      required IconData icon,
+      required Color iconBg,
+      required Color iconBorder,
+      required Color iconColor,
+      required String url,
+      String backUrl = '',
+      String number = '',
+      String expiry = 'On file',
+    }) {
+      final hasFile = url.isNotEmpty;
+      final isDocVerified = hasFile && isAccountVerified;
+    final String status = !hasFile
+        ? 'Pending'
+        : (isDocVerified ? 'Verified' : 'Under Review');
+      return {
+        'title': title,
+        'fullTitle': fullTitle,
+        'subtitle': hasFile
+            ? (isDocVerified ? 'Verified on file' : 'Uploaded • Under review')
+            : subtitleWhenMissing,
+        'icon': icon,
+        'iconBg': iconBg,
+        'iconBorder': iconBorder,
+        'iconColor': iconColor,
+        'isUploaded': hasFile,
+        'isVerified': isDocVerified,
+        'isRequired': isRequired,
+        'status': status,
+        'number': number,
+        'expiry': expiry,
+        'hasFrontBack': backUrl.isNotEmpty,
+        'url': url,
+        'backUrl': backUrl,
+      };
     }
 
-    final medUrl =
-        (creds['medical_card'] ??
-                creds['medical_card_document'] ??
-                details['medical_card_document'] ??
-                '')
-            .toString()
-            .trim();
-    if (medUrl.isNotEmpty) {
-      docs.add({
-        'title': 'Medical Certificate',
-        'fullTitle': 'DOT Medical Examiner Certificate',
-        'icon': Icons.article_outlined,
-        'iconBg': const Color(0xFFECFDF5),
-        'iconBorder': const Color(0xFFA7F3D0),
-        'iconColor': const Color(0xFF059669),
-        'isVerified': isAccountVerified,
-        'status': isAccountVerified ? 'Verified' : 'Under Review',
-        'number':
-            (creds['medical_card_number'] ??
-                    details['medical_card_number'] ??
-                    '')
-                .toString(),
-        'expiry':
-            (creds['medical_card_expiry'] ??
-                    details['medical_card_expiry'] ??
-                    'On file')
-                .toString(),
-        'hasFrontBack': false,
-        'url': medUrl,
-        'backUrl': '',
-      });
-    }
-
-    final insUrl =
-        (creds['insurance'] ??
-                creds['insurance_document'] ??
-                details['insurance_document'] ??
-                '')
-            .toString()
-            .trim();
-    if (insUrl.isNotEmpty) {
-      docs.add({
-        'title': 'Fleet Insurance',
-        'fullTitle': 'Commercial Fleet Insurance',
-        'icon': Icons.shield_outlined,
-        'iconBg': const Color(0xFFF5F3FF),
-        'iconBorder': const Color(0xFFDDD6FE),
-        'iconColor': const Color(0xFF7C3AED),
-        'isVerified': isAccountVerified,
-        'status': isAccountVerified ? 'Verified' : 'Under Review',
-        'number':
-            (creds['insurance_number'] ?? details['insurance_number'] ?? '')
-                .toString(),
-        'expiry':
-            (creds['insurance_expiry'] ??
-                    details['insurance_expiry'] ??
-                    'On file')
-                .toString(),
-        'hasFrontBack': false,
-        'url': insUrl,
-        'backUrl': '',
-      });
-    }
+    docs.add(
+      buildDocEntry(
+        title: 'Driving License (Front)',
+        fullTitle: 'Commercial Driver License (Front)',
+        subtitleWhenMissing: 'Pending upload • Front side required',
+        isRequired: true,
+        icon: Icons.badge_outlined,
+        iconBg: const Color(0xFFEFF6FF),
+        iconBorder: const Color(0xFFBFDBFE),
+        iconColor: const Color(0xFF2563EB),
+        url: licenseUrl,
+        backUrl: licenseBackUrl,
+        number: licenseNumber,
+        expiry: licenseExpiry,
+      ),
+    );
+    docs.add(
+      buildDocEntry(
+        title: 'Driving License (Back)',
+        fullTitle: 'Commercial Driver License (Back)',
+        subtitleWhenMissing: 'Pending upload • Back side required',
+        isRequired: true,
+        icon: Icons.credit_card_outlined,
+        iconBg: const Color(0xFFFFF7ED),
+        iconBorder: const Color(0xFFFED7AA),
+        iconColor: const Color(0xFFEA580C),
+        url: licenseBackUrl,
+        number: licenseNumber,
+        expiry: licenseExpiry,
+      ),
+    );
+    docs.add(
+      buildDocEntry(
+        title: 'Medical Certificate',
+        fullTitle: 'DOT Medical Examiner Certificate',
+        subtitleWhenMissing: 'Pending upload • Optional',
+        isRequired: false,
+        icon: Icons.medical_services_outlined,
+        iconBg: const Color(0xFFECFDF5),
+        iconBorder: const Color(0xFFA7F3D0),
+        iconColor: const Color(0xFF059669),
+        url: medUrl,
+        number: medNumber,
+        expiry: medExpiry,
+      ),
+    );
+    docs.add(
+      buildDocEntry(
+        title: 'Insurance Document',
+        fullTitle: 'Commercial Carrier Insurance',
+        subtitleWhenMissing: 'Pending upload • Optional',
+        isRequired: false,
+        icon: Icons.shield_outlined,
+        iconBg: const Color(0xFFF5F3FF),
+        iconBorder: const Color(0xFFDDD6FE),
+        iconColor: const Color(0xFF7C3AED),
+        url: insUrl,
+        number: insNumber,
+        expiry: insExpiry,
+      ),
+    );
 
     return docs;
   }
@@ -491,12 +592,12 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   // Stats
-  final String _totalTrips = '248';
+  String _totalTrips = '0';
   // Driver rating from backend profile (`rating` / `average_rating`).
-  // Shows 'New' until the backend returns a real rating.
-  String _rating = 'New';
-  final String _yearsExp = '1.2+';
-  final String _completionRate = '100%';
+  // Shows '0' until the backend returns a real rating.
+  String _rating = '0';
+  String _yearsExp = '0';
+  String _completionRate = '0%';
 
   // Design Tokens (exact match to user mockup)
   static const Color primaryOrange = Color(0xFFFF5722);
@@ -1053,54 +1154,50 @@ class _ProfileScreenState extends State<ProfileScreen>
                           parent: BouncingScrollPhysics(),
                         ),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 16.0,
-                          vertical: 8.0,
+                          horizontal: 14.0,
+                          vertical: 6.0,
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             // Driver Profile Header Card
                             _buildProfileHeaderCard(),
-                            const SizedBox(height: 12),
+                            const SizedBox(height: 8),
 
                             // 4-Column Stat Bar
                             _buildStatBar(),
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 10),
 
                             // Tab Segmented Selector (Personal Info & Documents)
                             _buildSegmentedTabBar(),
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 10),
 
                             // Content View based on Tab
                             if (_selectedTabIndex == 0) ...[
                               // Card 1: Personal Information
                               _buildPersonalInfoCard(),
-                              const SizedBox(height: 14),
+                              const SizedBox(height: 10),
 
                               // Card 2: Driver Status
                               _buildDriverStatusCard(),
-                              const SizedBox(height: 14),
+                              const SizedBox(height: 10),
 
-                              // Card 3: Documents & Verification
-                              _buildDocumentsCard(),
-                              const SizedBox(height: 14),
-
-                              // Card 4: Account & Preferences
+                              // Card 3: Account & Preferences
                               _buildAccountPreferencesCard(),
-                              const SizedBox(height: 14),
+                              const SizedBox(height: 10),
 
-                              // Card 5: Support Section (from mockup)
+                              // Card 4: Support Section
                               _buildSupportCard(),
-                              const SizedBox(height: 18),
+                              const SizedBox(height: 12),
                             ] else ...[
                               // Dedicated Documents Tab View
                               _buildFullDocumentsView(),
-                              const SizedBox(height: 18),
+                              const SizedBox(height: 12),
                             ],
 
                             // Log Out Action Button
                             _buildLogoutButton(),
-                            const SizedBox(height: 28),
+                            const SizedBox(height: 18),
                           ],
                         ),
                       ),
@@ -1720,7 +1817,7 @@ class _ProfileScreenState extends State<ProfileScreen>
       width: double.infinity,
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
+        borderRadius: BorderRadius.circular(4.0),
         border: Border.all(color: const Color(0xFFFEE2E2), width: 1.0),
         boxShadow: [
           BoxShadow(
@@ -1734,19 +1831,19 @@ class _ProfileScreenState extends State<ProfileScreen>
         color: Colors.transparent,
         child: InkWell(
           onTap: () => LogoutHelper.showLogoutDialog(context),
-          borderRadius: BorderRadius.circular(6.0),
+          borderRadius: BorderRadius.circular(4.0),
           splashColor: const Color(0xFFFEE2E2),
           child: const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16.0, vertical: 14.0),
+            padding: EdgeInsets.symmetric(horizontal: 14.0, vertical: 11.0),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.logout_rounded, color: Color(0xFFDC2626), size: 20),
-                SizedBox(width: 8),
+                Icon(Icons.logout_rounded, color: Color(0xFFDC2626), size: 18),
+                SizedBox(width: 6),
                 Text(
                   'Log Out',
                   style: TextStyle(
-                    fontSize: 14.5,
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w700,
                     color: Color(0xFFDC2626),
                     letterSpacing: -0.2,
@@ -1763,18 +1860,41 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   // 2. DRIVER PROFILE HEADER CARD
   // =========================================================================
+  BoxDecoration _cardDecoration({
+    Color color = Colors.white,
+    Color borderColor = slate200,
+    double radius = 4.0,
+  }) {
+    return BoxDecoration(
+      color: color,
+      borderRadius: BorderRadius.circular(radius),
+      border: Border.all(color: borderColor, width: 1.0),
+      boxShadow: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.02),
+          blurRadius: 3,
+          offset: const Offset(0, 1),
+        ),
+      ],
+    );
+  }
+
   Widget _buildProfileHeaderCard() {
     return Container(
-      padding: const EdgeInsets.all(14.0),
+      padding: const EdgeInsets.all(12.0),
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Colors.white, Color(0xFFFFF9F5)],
+        ),
+        borderRadius: BorderRadius.circular(4.0),
         border: Border.all(color: slate200, width: 1.0),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 8,
-            offset: const Offset(0, 2),
+            blurRadius: 3,
+            offset: const Offset(0, 1),
           ),
         ],
       ),
@@ -1786,11 +1906,16 @@ class _ProfileScreenState extends State<ProfileScreen>
             clipBehavior: Clip.none,
             children: [
               Container(
-                width: 66,
-                height: 66,
-                decoration: const BoxDecoration(
+                width: 54,
+                height: 54,
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: slate100,
+                  border: Border.all(
+                    color: primaryOrange.withValues(alpha: 0.45),
+                    width: 1.8,
+                  ),
+                  color: orangeLightBg,
                 ),
                 child: ClipOval(
                   child:
@@ -1798,29 +1923,25 @@ class _ProfileScreenState extends State<ProfileScreen>
                           _profilePictureUrl!.isNotEmpty)
                       ? Image.network(
                           _profilePictureUrl!,
-                          width: 66,
-                          height: 66,
+                          width: 50,
+                          height: 50,
                           fit: BoxFit.cover,
                           errorBuilder: (context, error, stackTrace) {
-                            return const Icon(
-                              Icons.person_rounded,
-                              size: 38,
-                              color: primaryOrange,
+                            return const Center(
+                              child: Icon(
+                                Icons.person_rounded,
+                                size: 28,
+                                color: primaryOrange,
+                              ),
                             );
                           },
                         )
-                      : Image.asset(
-                          'assets/images/driver_avatar.png',
-                          width: 66,
-                          height: 66,
-                          fit: BoxFit.cover,
-                          errorBuilder: (context, error, stackTrace) {
-                            return const Icon(
-                              Icons.person_rounded,
-                              size: 38,
-                              color: primaryOrange,
-                            );
-                          },
+                      : const Center(
+                          child: Icon(
+                            Icons.person_rounded,
+                            size: 28,
+                            color: primaryOrange,
+                          ),
                         ),
                 ),
               ),
@@ -1841,16 +1962,16 @@ class _ProfileScreenState extends State<ProfileScreen>
                     }
                   },
                   child: Container(
-                    width: 24,
-                    height: 24,
+                    width: 20,
+                    height: 20,
                     decoration: BoxDecoration(
                       color: Colors.white,
                       shape: BoxShape.circle,
-                      border: Border.all(color: slate200, width: 1.5),
+                      border: Border.all(color: slate200, width: 1.2),
                       boxShadow: const [
                         BoxShadow(
                           color: Colors.black12,
-                          blurRadius: 3,
+                          blurRadius: 2,
                           offset: Offset(0, 1),
                         ),
                       ],
@@ -1858,7 +1979,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                     child: const Center(
                       child: Icon(
                         Icons.camera_alt_outlined,
-                        size: 12.5,
+                        size: 11,
                         color: slate600,
                       ),
                     ),
@@ -1867,7 +1988,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               ),
             ],
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: 11),
 
           // Name, Subtitle and Status Pill
           Expanded(
@@ -1878,34 +1999,36 @@ class _ProfileScreenState extends State<ProfileScreen>
                 Text(
                   _driverName,
                   style: const TextStyle(
-                    fontSize: 17,
+                    fontSize: 15.5,
                     fontWeight: FontWeight.w800,
                     color: slate900,
                     letterSpacing: -0.2,
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 1),
                 Text(
                   _driverRole,
                   style: const TextStyle(
-                    fontSize: 13,
+                    fontSize: 12,
                     fontWeight: FontWeight.w500,
                     color: slate500,
                   ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 5),
 
                 // Status Pill Dropdown
                 GestureDetector(
                   onTap: _showStatusBottomSheet,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3.5,
+                      horizontal: 7,
+                      vertical: 2.5,
                     ),
                     decoration: BoxDecoration(
                       color: _isOnline ? successGreenLight : slate100,
-                      borderRadius: BorderRadius.circular(16),
+                      borderRadius: BorderRadius.circular(14),
                       border: Border.all(
                         color: _isOnline ? successGreenBorder : slate200,
                         width: 1,
@@ -1915,8 +2038,8 @@ class _ProfileScreenState extends State<ProfileScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                          width: 6.5,
-                          height: 6.5,
+                          width: 6,
+                          height: 6,
                           decoration: BoxDecoration(
                             color: _isOnline
                                 ? const Color(0xFF10B981)
@@ -1924,19 +2047,19 @@ class _ProfileScreenState extends State<ProfileScreen>
                             shape: BoxShape.circle,
                           ),
                         ),
-                        const SizedBox(width: 5),
+                        const SizedBox(width: 4),
                         Text(
                           _isOnline ? _driverStatus : 'Offline',
                           style: TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 11,
                             fontWeight: FontWeight.w700,
                             color: _isOnline ? successGreen : slate600,
                           ),
                         ),
-                        const SizedBox(width: 3),
+                        const SizedBox(width: 2),
                         Icon(
                           Icons.keyboard_arrow_down_rounded,
-                          size: 14,
+                          size: 13,
                           color: _isOnline ? successGreen : slate600,
                         ),
                       ],
@@ -1946,6 +2069,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               ],
             ),
           ),
+          const SizedBox(width: 8),
 
           // Edit Profile Action Button
           GestureDetector(
@@ -1968,19 +2092,19 @@ class _ProfileScreenState extends State<ProfileScreen>
                   .then((_) => _loadProfileData());
             },
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: orangeLightBg,
-                borderRadius: BorderRadius.circular(6.0),
+                borderRadius: BorderRadius.circular(16.0),
                 border: Border.all(color: orangeLightBorder, width: 1),
               ),
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.edit_outlined, size: 13, color: primaryOrange),
+                  Icon(Icons.edit_outlined, size: 12.5, color: primaryOrange),
                   SizedBox(width: 4),
                   Text(
-                    'Edit Profile',
+                    'Edit',
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
@@ -2001,19 +2125,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   Widget _buildStatBar() {
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 12.0, horizontal: 8.0),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.symmetric(vertical: 10.0, horizontal: 6.0),
+      decoration: _cardDecoration(),
       child: Row(
         children: [
           // Total Trips
@@ -2128,8 +2241,11 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   Widget _buildSegmentedTabBar() {
     return Container(
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: slate200, width: 1.5)),
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: slate100,
+        borderRadius: BorderRadius.circular(4.0),
+        border: Border.all(color: slate200),
       ),
       child: Row(
         children: [
@@ -2138,37 +2254,41 @@ class _ProfileScreenState extends State<ProfileScreen>
             child: GestureDetector(
               onTap: () => setState(() => _selectedTabIndex = 0),
               behavior: HitTestBehavior.opaque,
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 10.0),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                padding: const EdgeInsets.symmetric(vertical: 7.0),
                 decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(
-                      color: _selectedTabIndex == 0
-                          ? primaryOrange
-                          : Colors.transparent,
-                      width: 2.5,
-                    ),
-                  ),
+                  color: _selectedTabIndex == 0
+                      ? Colors.white
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(4.0),
+                  boxShadow: _selectedTabIndex == 0
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.05),
+                            blurRadius: 4,
+                            offset: const Offset(0, 1),
+                          ),
+                        ]
+                      : null,
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Icon(
                       Icons.person_outline_rounded,
-                      size: 18,
+                      size: 15.5,
                       color: _selectedTabIndex == 0 ? primaryOrange : slate500,
                     ),
-                    const SizedBox(width: 7),
+                    const SizedBox(width: 5),
                     Text(
                       'Personal Info',
                       style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 12.5,
                         fontWeight: _selectedTabIndex == 0
                             ? FontWeight.w700
                             : FontWeight.w600,
-                        color: _selectedTabIndex == 0
-                            ? primaryOrange
-                            : slate500,
+                        color: _selectedTabIndex == 0 ? slate900 : slate500,
                       ),
                     ),
                   ],
@@ -2182,37 +2302,41 @@ class _ProfileScreenState extends State<ProfileScreen>
             child: GestureDetector(
               onTap: () => setState(() => _selectedTabIndex = 1),
               behavior: HitTestBehavior.opaque,
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 10.0),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                padding: const EdgeInsets.symmetric(vertical: 7.0),
                 decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(
-                      color: _selectedTabIndex == 1
-                          ? primaryOrange
-                          : Colors.transparent,
-                      width: 2.5,
-                    ),
-                  ),
+                  color: _selectedTabIndex == 1
+                      ? Colors.white
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(4.0),
+                  boxShadow: _selectedTabIndex == 1
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.05),
+                            blurRadius: 4,
+                            offset: const Offset(0, 1),
+                          ),
+                        ]
+                      : null,
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Icon(
                       Icons.description_outlined,
-                      size: 18,
+                      size: 15.5,
                       color: _selectedTabIndex == 1 ? primaryOrange : slate500,
                     ),
-                    const SizedBox(width: 7),
+                    const SizedBox(width: 5),
                     Text(
                       'Documents',
                       style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 12.5,
                         fontWeight: _selectedTabIndex == 1
                             ? FontWeight.w700
                             : FontWeight.w600,
-                        color: _selectedTabIndex == 1
-                            ? primaryOrange
-                            : slate500,
+                        color: _selectedTabIndex == 1 ? slate900 : slate500,
                       ),
                     ),
                   ],
@@ -2230,19 +2354,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   Widget _buildPersonalInfoCard() {
     return Container(
-      padding: const EdgeInsets.all(16.0),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.all(12.0),
+      decoration: _cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2252,12 +2365,12 @@ class _ProfileScreenState extends State<ProfileScreen>
             children: [
               const Row(
                 children: [
-                  Icon(Icons.person, color: primaryOrange, size: 19),
-                  SizedBox(width: 8),
+                  Icon(Icons.person, color: primaryOrange, size: 17),
+                  SizedBox(width: 6),
                   Text(
                     'Personal Information',
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: 14,
                       fontWeight: FontWeight.w800,
                       color: slate900,
                     ),
@@ -2311,7 +2424,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
 
           // Detail Rows
           _buildInfoRow(
@@ -2319,19 +2432,19 @@ class _ProfileScreenState extends State<ProfileScreen>
             label: 'Full Name',
             value: _driverName,
           ),
-          const SizedBox(height: 13),
+          const SizedBox(height: 8),
           _buildInfoRow(
             icon: Icons.phone_outlined,
             label: 'Number',
             value: _cleanPhoneNumber(_phoneNumber),
           ),
-          const SizedBox(height: 13),
+          const SizedBox(height: 8),
           _buildInfoRow(
             icon: Icons.mail_outline,
             label: 'Email',
             value: _emailAddress,
           ),
-          const SizedBox(height: 13),
+          const SizedBox(height: 8),
           _buildInfoRow(
             icon: Icons.location_on_outlined,
             label: 'Address',
@@ -2350,15 +2463,15 @@ class _ProfileScreenState extends State<ProfileScreen>
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, size: 16, color: slate500),
-        const SizedBox(width: 8),
+        Icon(icon, size: 15, color: slate500),
+        const SizedBox(width: 7),
         SizedBox(
-          width: 80,
+          width: 68,
           child: Text(
             label,
             maxLines: 1,
             style: const TextStyle(
-              fontSize: 13,
+              fontSize: 12.5,
               fontWeight: FontWeight.w500,
               color: slate500,
             ),
@@ -2367,19 +2480,19 @@ class _ProfileScreenState extends State<ProfileScreen>
         const Text(
           ':  ',
           style: TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.w800,
-            color: slate800,
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: slate700,
           ),
         ),
         Expanded(
           child: Text(
             value,
             style: const TextStyle(
-              fontSize: 13,
+              fontSize: 12.5,
               fontWeight: FontWeight.w600,
               color: slate900,
-              height: 1.35,
+              height: 1.3,
             ),
             softWrap: true,
           ),
@@ -2393,19 +2506,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   Widget _buildDriverStatusCard() {
     return Container(
-      padding: const EdgeInsets.all(16.0),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.all(12.0),
+      decoration: _cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2415,12 +2517,12 @@ class _ProfileScreenState extends State<ProfileScreen>
             children: [
               const Row(
                 children: [
-                  Icon(Icons.shield_outlined, color: successGreen, size: 19),
-                  SizedBox(width: 8),
+                  Icon(Icons.shield_outlined, color: successGreen, size: 17),
+                  SizedBox(width: 6),
                   Text(
                     'Driver Status',
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: 14,
                       fontWeight: FontWeight.w800,
                       color: slate900,
                     ),
@@ -2430,9 +2532,10 @@ class _ProfileScreenState extends State<ProfileScreen>
               Row(
                 children: [
                   Transform.scale(
-                    scale: 0.85,
+                    scale: 0.8,
                     child: Switch(
                       value: _isOnline,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       onChanged: (val) {
                         setState(() {
                           _isOnline = val;
@@ -2445,10 +2548,11 @@ class _ProfileScreenState extends State<ProfileScreen>
                       inactiveTrackColor: slate200,
                     ),
                   ),
+                  const SizedBox(width: 2),
                   Text(
                     _isOnline ? 'Online' : 'Offline',
                     style: TextStyle(
-                      fontSize: 13,
+                      fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                       color: _isOnline ? successGreen : slate500,
                     ),
@@ -2457,58 +2561,41 @@ class _ProfileScreenState extends State<ProfileScreen>
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
 
           // Informational Status Box
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
               color: _isOnline ? successGreenLight : slate50,
-              borderRadius: BorderRadius.circular(6.0),
+              borderRadius: BorderRadius.circular(4.0),
               border: Border.all(
                 color: _isOnline ? successGreenBorder : slate200,
                 width: 1,
               ),
             ),
             child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Container(
-                  width: 8,
-                  height: 8,
-                  margin: const EdgeInsets.only(top: 4),
+                  width: 7,
+                  height: 7,
                   decoration: BoxDecoration(
                     color: _isOnline ? const Color(0xFF10B981) : slate400,
                     shape: BoxShape.circle,
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _isOnline
-                            ? 'You are online and available for new loads'
-                            : 'You are currently offline',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: slate900,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _isOnline
-                            ? 'Turn off when you are not available'
-                            : 'Turn on when you are ready to accept trips',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w400,
-                          color: slate500,
-                        ),
-                      ),
-                    ],
+                  child: Text(
+                    _isOnline
+                        ? 'Online and available for new loads'
+                        : 'Currently offline — turn on to accept trips',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: slate800,
+                    ),
                   ),
                 ),
               ],
@@ -2520,82 +2607,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   // =========================================================================
-  // 7. CARD 3: DOCUMENTS & VERIFICATION
+  // 7. DOCUMENTS LIST & STATUS HELPERS
   // =========================================================================
-  Widget _buildDocumentsCard() {
-    return Container(
-      padding: const EdgeInsets.all(16.0),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header Row
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Row(
-                children: [
-                  Icon(
-                    Icons.description_outlined,
-                    color: primaryOrange,
-                    size: 19,
-                  ),
-                  SizedBox(width: 8),
-                  Text(
-                    'Documents & Verification',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                      color: slate900,
-                    ),
-                  ),
-                ],
-              ),
-              GestureDetector(
-                onTap: () {
-                  setState(() => _selectedTabIndex = 1);
-                },
-                child: const Row(
-                  children: [
-                    Text(
-                      'View All',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: primaryOrange,
-                      ),
-                    ),
-                    SizedBox(width: 2),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 16,
-                      color: primaryOrange,
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-
-          // Backend-fetched documents with loading, error, and empty states
-          _buildDocumentsStateList(isDetailed: false),
-        ],
-      ),
-    );
-  }
-
   Widget _buildDocumentsStateList({required bool isDetailed}) {
     if (_isLoadingDocuments) {
       return const Padding(
@@ -2683,24 +2696,131 @@ class _ProfileScreenState extends State<ProfileScreen>
     );
   }
 
+  Widget _buildDocumentStatusBadge(Map<String, dynamic> doc) {
+    final bool isVerified = doc['isVerified'] == true;
+    final bool isUploaded = doc['isUploaded'] == true;
+
+    if (isVerified) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: successGreenLight,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: successGreenBorder),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.check_circle_rounded, size: 11, color: successGreen),
+            SizedBox(width: 3),
+            Text(
+              'Verified',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: successGreen,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (isUploaded) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFFBEB),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: const Color(0xFFFDE68A)),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.access_time_rounded,
+              size: 11,
+              color: Color(0xFFD97706),
+            ),
+            SizedBox(width: 3),
+            Text(
+              'Under Review',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFFD97706),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: orangeLightBg,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: orangeLightBorder),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.hourglass_empty_rounded,
+            size: 11,
+            color: primaryOrange,
+          ),
+          SizedBox(width: 3),
+          Text(
+            'Pending',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: primaryOrange,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDocumentItem(Map<String, dynamic> doc) {
-    final bool isVerified = doc['isVerified'] as bool;
+    final bool isVerified = doc['isVerified'] == true;
+    final bool isUploaded = doc['isUploaded'] == true;
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12.0),
+      padding: const EdgeInsets.only(bottom: 10.0),
       child: InkWell(
-        onTap: () => _openDocumentPreview(doc),
-        borderRadius: BorderRadius.circular(6.0),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4.0),
+        onTap: () {
+          if (isUploaded) {
+            _openDocumentPreview(doc);
+          } else {
+            DocumentVerificationModal.show(
+              context,
+              onVerificationComplete: _loadProfileData,
+            );
+          }
+        },
+        borderRadius: BorderRadius.circular(12.0),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 11.0),
+          decoration: BoxDecoration(
+            color: isVerified ? const Color(0xFFF8FFFB) : slate50,
+            borderRadius: BorderRadius.circular(12.0),
+            border: Border.all(
+              color: isVerified ? successGreenBorder : slate200,
+              width: 1,
+            ),
+          ),
           child: Row(
             children: [
               Container(
-                width: 28,
-                height: 28,
+                width: 38,
+                height: 38,
                 decoration: BoxDecoration(
                   color: doc['iconBg'] as Color,
-                  borderRadius: BorderRadius.circular(6.0),
+                  borderRadius: BorderRadius.circular(10.0),
                   border: Border.all(
                     color: doc['iconBorder'] as Color,
                     width: 1,
@@ -2709,84 +2829,40 @@ class _ProfileScreenState extends State<ProfileScreen>
                 child: Center(
                   child: Icon(
                     doc['icon'] as IconData,
-                    size: 15,
+                    size: 18,
                     color: doc['iconColor'] as Color,
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 12),
               Expanded(
-                child: Text(
-                  doc['title'] as String,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: slate800,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      doc['title'] as String,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: slate900,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      (doc['subtitle'] ?? '').toString(),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: isVerified ? successGreen : slate500,
+                        fontWeight:
+                            isVerified ? FontWeight.w600 : FontWeight.w500,
+                      ),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(width: 8),
-              if (isVerified)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: successGreenLight,
-                    borderRadius: BorderRadius.circular(4.0),
-                    border: Border.all(color: successGreenBorder),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.check, size: 11, color: successGreen),
-                      SizedBox(width: 3),
-                      Text(
-                        'Verified',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: successGreen,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFFFFBEB),
-                    borderRadius: BorderRadius.circular(4.0),
-                    border: Border.all(color: const Color(0xFFFDE68A)),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.access_time_rounded,
-                        size: 11,
-                        color: Color(0xFFD97706),
-                      ),
-                      SizedBox(width: 3),
-                      Text(
-                        'Pending',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: Color(0xFFD97706),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              const SizedBox(width: 6),
+              _buildDocumentStatusBadge(doc),
+              const SizedBox(width: 4),
               const Icon(
                 Icons.chevron_right_rounded,
                 size: 16,
@@ -2863,19 +2939,8 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   Widget _buildAccountPreferencesCard() {
     return Container(
-      padding: const EdgeInsets.all(16.0),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
+      padding: const EdgeInsets.all(12.0),
+      decoration: _cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2890,24 +2955,24 @@ class _ProfileScreenState extends State<ProfileScreen>
                     Icon(
                       Icons.settings_outlined,
                       color: primaryOrange,
-                      size: 19,
+                      size: 17,
                     ),
-                    SizedBox(width: 8),
+                    SizedBox(width: 6),
                     Text(
                       'App Settings & Security',
                       style: TextStyle(
-                        fontSize: 15,
+                        fontSize: 14,
                         fontWeight: FontWeight.w800,
                         color: slate900,
                       ),
                     ),
                   ],
                 ),
-                Icon(Icons.chevron_right_rounded, size: 20, color: slate600),
+                Icon(Icons.chevron_right_rounded, size: 18, color: slate600),
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
 
           // Push Notifications
           Row(
@@ -3061,28 +3126,28 @@ class _ProfileScreenState extends State<ProfileScreen>
   // =========================================================================
   Widget _buildSupportCard() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14.0, vertical: 12.0),
+      padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 10.0),
       decoration: BoxDecoration(
         color: orangeLightBg,
-        borderRadius: BorderRadius.circular(6.0),
+        borderRadius: BorderRadius.circular(4.0),
         border: Border.all(color: orangeLightBorder, width: 1.0),
       ),
       child: Row(
         children: [
           Container(
-            padding: const EdgeInsets.all(8),
+            padding: const EdgeInsets.all(7),
             decoration: BoxDecoration(
               color: Colors.white,
-              borderRadius: BorderRadius.circular(6.0),
+              borderRadius: BorderRadius.circular(4.0),
               border: Border.all(color: orangeLightBorder),
             ),
             child: const Icon(
               Icons.headset_mic_rounded,
-              size: 20,
+              size: 18,
               color: primaryOrange,
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
           const Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3091,12 +3156,12 @@ class _ProfileScreenState extends State<ProfileScreen>
                 Text(
                   '24/7 Driver Support',
                   style: TextStyle(
-                    fontSize: 13.5,
+                    fontSize: 13,
                     fontWeight: FontWeight.w700,
                     color: slate900,
                   ),
                 ),
-                SizedBox(height: 2),
+                SizedBox(height: 1),
                 Text(
                   'Reach dispatch anytime for assistance',
                   style: TextStyle(
@@ -3112,10 +3177,10 @@ class _ProfileScreenState extends State<ProfileScreen>
           GestureDetector(
             onTap: () => DispatchSupportModal.show(context),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: primaryOrange,
-                borderRadius: BorderRadius.circular(6.0),
+                borderRadius: BorderRadius.circular(4.0),
               ),
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
@@ -3123,7 +3188,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                   Text(
                     'Get Help',
                     style: TextStyle(
-                      fontSize: 12,
+                      fontSize: 11.5,
                       fontWeight: FontWeight.w700,
                       color: Colors.white,
                     ),
@@ -3131,7 +3196,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                   SizedBox(width: 4),
                   Icon(
                     Icons.arrow_forward_rounded,
-                    size: 13,
+                    size: 12.5,
                     color: Colors.white,
                   ),
                 ],
@@ -3171,10 +3236,10 @@ class _ProfileScreenState extends State<ProfileScreen>
       children: [
         // Compliance Overview Banner
         Container(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFFEFF6FF),
-            borderRadius: BorderRadius.circular(6.0),
+            borderRadius: BorderRadius.circular(4.0),
             border: Border.all(color: const Color(0xFFBFDBFE)),
           ),
           child: Row(
@@ -3182,9 +3247,9 @@ class _ProfileScreenState extends State<ProfileScreen>
               const Icon(
                 Icons.verified_user_outlined,
                 color: Color(0xFF2563EB),
-                size: 24,
+                size: 18,
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -3192,15 +3257,15 @@ class _ProfileScreenState extends State<ProfileScreen>
                     Text(
                       bannerTitle,
                       style: const TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 12.5,
                         fontWeight: FontWeight.w700,
                         color: slate900,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 1),
                     Text(
                       bannerSubtitle,
-                      style: const TextStyle(fontSize: 11.5, color: slate600),
+                      style: const TextStyle(fontSize: 10.5, color: slate600),
                     ),
                   ],
                 ),
@@ -3208,15 +3273,15 @@ class _ProfileScreenState extends State<ProfileScreen>
             ],
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 8),
 
         _buildDocumentsStateList(isDetailed: true),
 
-        const SizedBox(height: 14),
+        const SizedBox(height: 8),
         // Update / Upload Button
         SizedBox(
           width: double.infinity,
-          height: 44,
+          height: 38,
           child: ElevatedButton.icon(
             onPressed: () {
               DocumentVerificationModal.show(
@@ -3230,17 +3295,17 @@ class _ProfileScreenState extends State<ProfileScreen>
                 },
               );
             },
-            icon: const Icon(Icons.upload_file_outlined, size: 18),
+            icon: const Icon(Icons.upload_file_outlined, size: 16),
             label: const Text(
               'Upload Missing Documents',
-              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
             ),
             style: ElevatedButton.styleFrom(
               backgroundColor: primaryOrange,
               foregroundColor: Colors.white,
               elevation: 0,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(6.0),
+                borderRadius: BorderRadius.circular(4.0),
               ),
             ),
           ),
@@ -3250,143 +3315,147 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   Widget _buildScreenshotDocumentRow(Map<String, dynamic> doc) {
-    final bool isVerified = doc['isVerified'] as bool;
+    final bool isVerified = doc['isVerified'] == true;
+    final bool isUploaded = doc['isUploaded'] == true;
     final bool hasFrontBack = doc['hasFrontBack'] as bool? ?? false;
+    final bool isRequired = doc['isRequired'] == true;
+    final String subtitleText = isUploaded
+        ? (isVerified
+            ? 'Verified on Server'
+            : 'Uploaded on Server • Under Review')
+        : ((doc['subtitle'] as String?) ?? 'Pending upload');
 
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6.0),
-        border: Border.all(color: slate200),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.02),
-            blurRadius: 4,
-            offset: const Offset(0, 1),
-          ),
-        ],
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          // Left Icon Box
-          Container(
-            width: 36,
-            height: 36,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(4.0),
+          onTap: () {
+            if (isUploaded) {
+              _openDocumentPreview(doc);
+            } else {
+              DocumentVerificationModal.show(
+                context,
+                onVerificationComplete: () {
+                  AppToast.success(context, 'Document verification updated!');
+                  _loadProfileData();
+                },
+              );
+            }
+          },
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
-              color: doc['iconBg'] as Color,
-              borderRadius: BorderRadius.circular(6.0),
-              border: Border.all(color: doc['iconBorder'] as Color, width: 1),
-            ),
-            child: Center(
-              child: Icon(
-                doc['icon'] as IconData,
-                size: 18,
-                color: doc['iconColor'] as Color,
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(4.0),
+              border: Border.all(
+                color: isUploaded ? const Color(0xFF86EFAC) : slate200,
+                width: 1,
               ),
-            ),
-          ),
-          const SizedBox(width: 12),
-
-          // Document Title & Subtitle Info
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  doc['title'] as String,
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                    color: slate900,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  isVerified ? 'Uploaded' : 'Pending upload',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isVerified ? successGreen : slate400,
-                    fontWeight: isVerified ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.02),
+                  blurRadius: 3,
+                  offset: const Offset(0, 1),
                 ),
               ],
             ),
-          ),
-          const SizedBox(width: 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                // Left Icon Box (matches EditProfileScreen)
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: isUploaded
+                        ? const Color(0xFFECFDF5)
+                        : primaryOrange.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(4.0),
+                  ),
+                  child: Icon(
+                    isUploaded
+                        ? Icons.verified_rounded
+                        : (doc['icon'] as IconData),
+                    size: 17,
+                    color: isUploaded
+                        ? const Color(0xFF059669)
+                        : primaryOrange,
+                  ),
+                ),
+                const SizedBox(width: 10),
 
-          // Status Badge (Verified or Pending) with 4px radius
-          if (isVerified)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(
-                color: successGreenLight,
-                borderRadius: BorderRadius.circular(4.0),
-                border: Border.all(color: successGreenBorder),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.check_circle_outline_rounded,
-                    size: 12,
-                    color: successGreen,
+                // Document Title, Optional Pill & Subtitle Info
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            doc['title'] as String,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: slate900,
+                            ),
+                          ),
+                          if (!isRequired)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF1F5F9),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: const Text(
+                                'Optional',
+                                style: TextStyle(
+                                  color: slate500,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        subtitleText,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: isUploaded
+                              ? const Color(0xFF059669)
+                              : slate500,
+                          fontWeight: isUploaded
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                   ),
-                  SizedBox(width: 4),
-                  Text(
-                    'Verified',
-                    style: TextStyle(
-                      color: successGreen,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(
-                color: const Color(0xFFFFFBEB),
-                borderRadius: BorderRadius.circular(4.0),
-                border: Border.all(color: const Color(0xFFFDE68A)),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.access_time_rounded,
-                    size: 12,
-                    color: Color(0xFFD97706),
-                  ),
-                  SizedBox(width: 4),
-                  Text(
-                    'Pending',
-                    style: TextStyle(
-                      color: Color(0xFFD97706),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          const SizedBox(width: 4),
+                ),
+                const SizedBox(width: 6),
 
-          // Three-Dot Popup Menu
+                // Status Badge
+                _buildDocumentStatusBadge(doc),
+                const SizedBox(width: 2),
+
+                // Three-Dot Popup Menu
           PopupMenuButton<String>(
             icon: const Icon(
               Icons.more_vert_rounded,
-              size: 20,
+              size: 18,
               color: slate600,
             ),
             tooltip: 'Options',
@@ -3524,6 +3593,9 @@ class _ProfileScreenState extends State<ProfileScreen>
             ],
           ),
         ],
+      ),
+          ),
+        ),
       ),
     );
   }

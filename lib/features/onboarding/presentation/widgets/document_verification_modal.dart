@@ -45,7 +45,6 @@ class DocumentVerificationModal extends StatefulWidget {
 
   /// Formats array/JSON-array/string backend values cleanly for text inputs so
   /// empty `[]` responses leave the field blank and show its placeholder.
-  @visibleForTesting
   static String formatListOrText(dynamic raw) {
     if (raw == null) return '';
     if (raw is List) {
@@ -115,8 +114,27 @@ class DocumentVerificationModal extends StatefulWidget {
     return false;
   }
 
+  /// Maps backend integer or string experience values (`0`, `1`, `3`, `5`, `10`,
+  /// `'3-5 years'`) to the dropdown option strings used in the app.
+  static String? normalizeExperienceOption(
+    dynamic raw, {
+    bool allowZero = true,
+  }) {
+    final text = formatListOrText(raw);
+    if (text.isEmpty) return null;
+    if (_DocumentVerificationModalState.experienceOptions.contains(text)) {
+      return text;
+    }
+    final numVal = int.tryParse(text);
+    if (numVal == null) return null;
+    if (numVal <= 0) return allowZero ? 'Less than 1 year' : null;
+    if (numVal <= 2) return '1-2 years';
+    if (numVal <= 4) return '3-5 years';
+    if (numVal <= 9) return '5-10 years';
+    return '10+ years';
+  }
+
   /// Resolves a driver's saved location across flat and nested profile payloads.
-  @visibleForTesting
   static String extractCurrentLocation(Map<String, dynamic> data) {
     final userMap = _DocumentVerificationModalState._asMap(data['user']);
     final personalMap = _DocumentVerificationModalState._asMap(
@@ -532,8 +550,11 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
       if (license != null && licenseClassOptions.contains(license)) {
         _licenseClass = license;
       }
-      final exp = _nullableText(details['experience_years']);
-      if (exp != null && experienceOptions.contains(exp)) {
+      final exp = DocumentVerificationModal.normalizeExperienceOption(
+        details['experience_years'],
+        allowZero: _hasExistingServerProfile || license != null,
+      );
+      if (exp != null) {
         _experienceYears = exp;
       }
       final endorsements = formatListOrText(details['endorsements']);
@@ -751,15 +772,17 @@ class _DocumentVerificationModalState extends State<DocumentVerificationModal> {
         await _clearDraft();
         if (mounted) {
           setState(() => _isSubmitting = false);
-          final rootNav = Navigator.of(context, rootNavigator: true);
+          final rootOverlay =
+              Overlay.maybeOf(context, rootOverlay: true) ??
+              Navigator.maybeOf(context, rootNavigator: true)?.overlay;
           Navigator.pop(context);
           widget.onVerificationComplete();
-          final toastContext = rootNav.context;
-          if (toastContext.mounted) {
+          if (rootOverlay != null && rootOverlay.mounted) {
             AppToast.success(
-              toastContext,
+              rootOverlay.context,
               'Driver profile & compliance documents submitted for Admin review!',
               icon: Icons.hourglass_top_rounded,
+              overlayState: rootOverlay,
             );
           }
         }

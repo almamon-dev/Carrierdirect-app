@@ -13,7 +13,10 @@ import 'package:driver_app/features/dashboard/presentation/screens/dashboard_scr
 import 'package:driver_app/features/onboarding/data/models/driver_verification_info.dart';
 import 'package:driver_app/features/onboarding/presentation/screens/admin_approval_screen.dart';
 import 'package:driver_app/features/onboarding/presentation/widgets/document_verification_modal.dart';
+import 'package:driver_app/features/profile/presentation/screens/edit_profile_screen.dart';
+import 'package:driver_app/features/profile/presentation/screens/profile_screen.dart';
 import 'package:driver_app/services/location_service.dart';
+import 'package:driver_app/shared/utils/app_toast.dart';
 import 'package:driver_app/shared/utils/file_upload_helper.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -598,6 +601,167 @@ void main() {
         isFalse,
       );
     });
+
+    testWidgets('EditProfileScreen strips international dial code and allows saving without re-entering optional compliance fields', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const EditProfileScreen(
+            initialName: 'Aidan Moroney',
+            initialPhone: '+353868774433',
+            initialEmail: 'aidan@example.com',
+            initialAddress: 'Dublin, Ireland',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('+353'), findsOneWidget);
+      expect(find.text('868774433'), findsOneWidget);
+      expect(find.text('353868774433'), findsNothing);
+      expect(
+        find.text('CarrierDirect ID: #DRV-84920 • Level 1 Verified Driver'),
+        findsNothing,
+      );
+
+      // Email field must be disabled / read-only.
+      final emailField = tester.widget<TextFormField>(
+        find.widgetWithText(TextFormField, 'aidan@example.com'),
+      );
+      expect(emailField.enabled, isFalse);
+
+      // Step 2 & Step 3 aligned fields are present instead of old static inputs.
+      expect(find.text('Driver Details & Qualifications'), findsOneWidget);
+      expect(find.text('License Class'), findsOneWidget);
+      expect(find.text('Years of Experience'), findsOneWidget);
+      expect(find.text('Endorsements'), findsOneWidget);
+      expect(find.text('Vehicle Types'), findsOneWidget);
+      expect(find.text('Driving License (Front)'), findsOneWidget);
+      expect(find.text('Driving License (Back)'), findsOneWidget);
+      expect(find.text('Medical Certificate'), findsOneWidget);
+      expect(find.text('Insurance Document'), findsOneWidget);
+
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+    });
+
+    test('DocumentVerificationModal.normalizeExperienceOption maps backend integers to dropdown labels', () {
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption(3),
+        '3-5 years',
+      );
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption('1'),
+        '1-2 years',
+      );
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption(5),
+        '5-10 years',
+      );
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption(10),
+        '10+ years',
+      );
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption(0, allowZero: true),
+        'Less than 1 year',
+      );
+      expect(
+        DocumentVerificationModal.normalizeExperienceOption(0, allowZero: false),
+        isNull,
+      );
+    });
+
+    testWidgets(
+      'ProfileScreen hides documents on Personal Info tab and shows all 4 documents with Pending badges on Documents tab',
+      (tester) async {
+        await SecureStorage().write(AppConstants.keyAuthToken, 'live-token');
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ProfileScreen(
+              httpGet: (uri, {headers}) async {
+                return http.Response(
+                  jsonEncode({
+                    'success': true,
+                    'data': {
+                      'id': 1,
+                      'name': 'Aidan Moroney',
+                      'email': 'aidan@example.com',
+                      'phone': '+353868774433',
+                      'verification': {'status': 'pending'},
+                      'documents': [
+                        {
+                          'title': 'Driving License',
+                          'url': 'https://example.com/license-front.jpg',
+                          'status': 'Uploaded',
+                        },
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pump();
+
+        // Personal Info tab must NOT render the old Documents & Verification card.
+        expect(find.text('Documents & Verification'), findsNothing);
+        expect(find.text('Personal Information'), findsOneWidget);
+
+        // Switch to Documents tab.
+        await tester.tap(find.text('Documents'));
+        await tester.pump();
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        expect(find.text('Driving License (Front)'), findsOneWidget);
+        expect(find.text('Driving License (Back)'), findsOneWidget);
+        expect(find.text('Medical Certificate'), findsOneWidget);
+        expect(find.text('Insurance Document'), findsOneWidget);
+
+        // Uploaded doc shows Under Review; 3 missing docs show Pending.
+        expect(find.text('Under Review'), findsOneWidget);
+        expect(find.text('Pending'), findsNWidgets(3));
+      },
+    );
+
+    testWidgets(
+      'AppToast.success handles Navigator context safely without throwing No Overlay widget found',
+      (tester) async {
+        late BuildContext navContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (ctx) {
+                navContext = Navigator.of(ctx, rootNavigator: true).context;
+                return const Scaffold(body: SizedBox.shrink());
+              },
+            ),
+          ),
+        );
+
+        AppToast.success(navContext, 'Submitted successfully!');
+        await tester.pump();
+        expect(find.text('Submitted successfully!'), findsOneWidget);
+
+        // Let the toast timer complete so no pending timers remain.
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+      },
+    );
   });
 }
 

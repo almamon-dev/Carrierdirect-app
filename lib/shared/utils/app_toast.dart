@@ -24,12 +24,18 @@ class AppToast {
     String? actionLabel,
     VoidCallback? onAction,
     Duration duration = const Duration(milliseconds: 2200),
+    OverlayState? overlayState,
   }) {
     _currentEntry?.remove();
     _currentEntry = null;
 
     final overlay =
-        Overlay.maybeOf(context, rootOverlay: true) ?? Overlay.of(context);
+        overlayState ??
+        Overlay.maybeOf(context, rootOverlay: true) ??
+        Overlay.maybeOf(context) ??
+        Navigator.maybeOf(context, rootNavigator: true)?.overlay ??
+        Navigator.maybeOf(context)?.overlay;
+    if (overlay == null || !overlay.mounted) return;
 
     Color accentColor;
     Color softBgColor;
@@ -92,6 +98,7 @@ class AppToast {
     String? actionLabel,
     VoidCallback? onAction,
     Duration duration = const Duration(milliseconds: 2200),
+    OverlayState? overlayState,
   }) {
     show(
       context,
@@ -102,6 +109,7 @@ class AppToast {
       actionLabel: actionLabel,
       onAction: onAction,
       duration: duration,
+      overlayState: overlayState,
     );
   }
 

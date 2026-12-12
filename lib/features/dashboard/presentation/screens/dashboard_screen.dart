@@ -45,6 +45,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   int _unreadNotificationCount = 0;
   String _headerDriverName = '';
   String? _headerAvatarUrl;
+  bool _isLoadingHeaderProfile = true;
   Timer? _notificationPollerTimer;
   DashboardStatsModel? _dashboardStats;
   List<ShipmentItem> _allDashboardShipments = [];
@@ -698,6 +699,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         if (mounted) {
           setState(() {
             _isComplianceVerified = true;
+            _isLoadingHeaderProfile = false;
             if (data['name'] != null) {
               _headerDriverName = data['name'].toString();
             }
@@ -723,7 +725,10 @@ class _DashboardScreenState extends State<DashboardScreen>
     }
 
     if (mounted) {
-      setState(() => _isComplianceVerified = true);
+      setState(() {
+        _isComplianceVerified = true;
+        _isLoadingHeaderProfile = false;
+      });
     }
     return true;
   }
@@ -1124,21 +1129,28 @@ class _DashboardScreenState extends State<DashboardScreen>
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(22),
                         child:
-                            (_headerAvatarUrl != null &&
-                                _headerAvatarUrl!.isNotEmpty)
+                            (_isLoadingHeaderProfile &&
+                                (_headerAvatarUrl == null ||
+                                    _headerAvatarUrl!.isEmpty))
+                            ? _buildShimmerBox(
+                                width: 44,
+                                height: 44,
+                                borderRadius: BorderRadius.circular(22),
+                              )
+                            : (_headerAvatarUrl != null &&
+                                  _headerAvatarUrl!.isNotEmpty)
                             ? Image.network(
                                 _headerAvatarUrl!,
                                 fit: BoxFit.cover,
-                                errorBuilder: (context, error, stackTrace) {
-                                  return Image.asset(
-                                    'assets/images/driver_avatar.png',
-                                    fit: BoxFit.cover,
-                                  );
-                                },
-                              )
-                            : Image.asset(
-                                'assets/images/driver_avatar.png',
-                                fit: BoxFit.cover,
+                                loadingBuilder:
+                                    (context, child, loadingProgress) {
+                                      if (loadingProgress == null) return child;
+                                      return _buildShimmerBox(
+                                        width: 44,
+                                        height: 44,
+                                        borderRadius: BorderRadius.circular(22),
+                                      );
+                                    },
                                 errorBuilder: (context, error, stackTrace) {
                                   return Container(
                                     color: primaryColor.withValues(alpha: 0.12),
@@ -1149,6 +1161,14 @@ class _DashboardScreenState extends State<DashboardScreen>
                                     ),
                                   );
                                 },
+                              )
+                            : Container(
+                                color: primaryColor.withValues(alpha: 0.12),
+                                child: const Icon(
+                                  Icons.person_rounded,
+                                  color: primaryColor,
+                                  size: 24,
+                                ),
                               ),
                       ),
                     ),
@@ -1184,19 +1204,28 @@ class _DashboardScreenState extends State<DashboardScreen>
                         ),
                       ),
                       const SizedBox(height: 2),
-                      Text(
-                        _headerDriverName.isNotEmpty
-                            ? '$_headerDriverName 👋'
-                            : 'Billy Smith 👋',
-                        style: const TextStyle(
-                          color: Color(0xFF0F172A),
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.3,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                      (_isLoadingHeaderProfile && _headerDriverName.isEmpty)
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: _buildShimmerBox(
+                                width: 118,
+                                height: 16,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            )
+                          : Text(
+                              _headerDriverName.isNotEmpty
+                                  ? '$_headerDriverName 👋'
+                                  : 'Driver 👋',
+                              style: const TextStyle(
+                                color: Color(0xFF0F172A),
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.3,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                     ],
                   ),
                 ),

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:country_picker/country_picker.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import '../../../../core/storage/local_storage.dart';
 import '../../../../core/storage/secure_storage.dart';
 import '../../../../shared/utils/app_toast.dart';
 import '../../../../shared/utils/file_upload_helper.dart';
+import '../../../onboarding/presentation/widgets/document_verification_modal.dart';
 
 class EditProfileScreen extends StatefulWidget {
   final String? initialName;
@@ -39,7 +41,8 @@ class EditProfileScreen extends StatefulWidget {
   State<EditProfileScreen> createState() => _EditProfileScreenState();
 }
 
-class _EditProfileScreenState extends State<EditProfileScreen> {
+class _EditProfileScreenState extends State<EditProfileScreen>
+    with SingleTickerProviderStateMixin {
   final _formKey = GlobalKey<FormState>();
 
   // Controllers
@@ -47,14 +50,44 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   late final TextEditingController _phoneController;
   late final TextEditingController _emailController;
   late final TextEditingController _addressController;
-  late final TextEditingController _cdlController;
-  late final TextEditingController _dotMedController;
-  late final TextEditingController _insuranceController;
-  late final TextEditingController _emergencyController;
+  late final TextEditingController _endorsementsController;
+  late final TextEditingController _vehicleTypesController;
 
+  static const List<String> _licenseClassOptions = [
+    'Class A CDL',
+    'Class B CDL',
+    'Class C CDL',
+    'Class D',
+    'Class E',
+  ];
+  static const List<String> _experienceOptions = [
+    'Less than 1 year',
+    '1-2 years',
+    '3-5 years',
+    '5-10 years',
+    '10+ years',
+  ];
+
+  String? _licenseClass;
+  String? _experienceYears;
   String _selectedCountryFlag = '🇺🇸';
   String _selectedCountryCode = '+1';
   bool _isSaving = false;
+  bool _isLoadingProfile = true;
+  late final AnimationController _skeletonController;
+  String? _existingLicenseFrontUrl;
+  String? _existingLicenseBackUrl;
+  String? _existingMedicalCardUrl;
+  String? _existingInsuranceUrl;
+  String? _profilePictureUrl;
+  String _driverCode = '';
+  bool _isVerified = false;
+  String _verificationLabel = 'Driver Profile';
+  UploadedFileInfo? _avatarFile;
+  UploadedFileInfo? _licenseFrontFile;
+  UploadedFileInfo? _licenseBackFile;
+  UploadedFileInfo? _medicalCardFile;
+  UploadedFileInfo? _insuranceFile;
 
   static const Color primaryColor = AppColors.primary;
   static const Color lightBg = AppColors.background;
@@ -74,35 +107,58 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     _addressController = TextEditingController(
       text: widget.initialAddress ?? '',
     );
-    _cdlController = TextEditingController(
-      text: widget.initialCdlNumber ?? '',
-    );
-    _dotMedController = TextEditingController(
-      text: widget.initialDotMedNumber ?? '',
-    );
-    _insuranceController = TextEditingController(
-      text: widget.initialInsuranceNumber ?? '',
-    );
-    _emergencyController = TextEditingController(
-      text: widget.initialEmergencyContact ?? '',
-    );
+    _endorsementsController = TextEditingController();
+    _vehicleTypesController = TextEditingController();
+    _skeletonController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1000),
+    )..repeat(reverse: true);
 
     _prefillFromLoggedInProfile();
   }
 
   void _applyPhoneInitialValue(String rawPhone) {
-    String phone = rawPhone.trim();
-    if (phone.startsWith('+880') || phone.startsWith('880')) {
-      _selectedCountryCode = '+880';
-      _selectedCountryFlag = '🇧🇩';
-      phone = phone.replaceFirst(RegExp(r'^\+?880'), '');
-      if (!phone.startsWith('0') && phone.length == 10) phone = '0$phone';
-    } else if (phone.startsWith('+1')) {
-      _selectedCountryCode = '+1';
-      _selectedCountryFlag = '🇺🇸';
-      phone = phone.replaceFirst(RegExp(r'^\+1'), '');
+    String phone = rawPhone.trim().replaceAll(RegExp(r'[\s\-\(\)]'), '');
+    if (phone.isEmpty) {
+      _phoneController.text = '';
+      return;
     }
-    _phoneController.text = phone;
+
+    final digitsOnly = phone.startsWith('+') ? phone.substring(1) : phone;
+    const preferredIsoByDialCode = <String, String>{
+      '1': 'US',
+      '44': 'GB',
+      '880': 'BD',
+      '353': 'IE',
+      '91': 'IN',
+    };
+    final allCountries = CountryService().getAll()
+      ..sort((a, b) => b.phoneCode.length.compareTo(a.phoneCode.length));
+
+    for (final country in allCountries) {
+      if (digitsOnly.startsWith(country.phoneCode) &&
+          digitsOnly.length > country.phoneCode.length + 4) {
+        final preferredIso = preferredIsoByDialCode[country.phoneCode];
+        final resolved = preferredIso != null
+            ? allCountries.firstWhere(
+                (c) => c.countryCode == preferredIso,
+                orElse: () => country,
+              )
+            : country;
+        _selectedCountryCode = '+${resolved.phoneCode}';
+        _selectedCountryFlag = resolved.flagEmoji;
+        String local = digitsOnly.substring(resolved.phoneCode.length);
+        if (resolved.phoneCode == '880' &&
+            !local.startsWith('0') &&
+            local.length == 10) {
+          local = '0$local';
+        }
+        _phoneController.text = local;
+        return;
+      }
+    }
+
+    _phoneController.text = digitsOnly;
   }
 
   Future<void> _prefillFromLoggedInProfile() async {
@@ -121,6 +177,17 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
             if (_phoneController.text.isEmpty && decoded['phone'] != null) {
               _applyPhoneInitialValue(decoded['phone'].toString());
             }
+            if ((_profilePictureUrl == null || _profilePictureUrl!.isEmpty) &&
+                decoded['profile_picture'] != null) {
+              _profilePictureUrl = decoded['profile_picture'].toString();
+            }
+            if (_driverCode.isEmpty &&
+                (decoded['driver_code'] ?? decoded['id']) != null) {
+              _driverCode = (decoded['driver_code'] ?? decoded['id']).toString();
+            }
+            _isVerified =
+                decoded['is_verified'] == true || decoded['is_verified'] == 1;
+            if (_isVerified) _verificationLabel = 'Verified Driver';
           });
         }
       }
@@ -176,68 +243,102 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                       '')
                   .toString()
                   .trim();
-          if (_phoneController.text.isEmpty && phone.isNotEmpty) {
+          if (phone.isNotEmpty) {
             _applyPhoneInitialValue(phone);
           }
-          final address =
-              (details['current_location'] ??
-                      personal['current_location'] ??
-                      personal['address'] ??
-                      data['address'] ??
-                      '')
-                  .toString()
-                  .trim();
+          final address = DocumentVerificationModal.extractCurrentLocation(data);
           if (_addressController.text.isEmpty && address.isNotEmpty) {
             _addressController.text = address;
           }
-          final cdl =
-              (creds['license_number'] ?? details['license_number'] ?? '')
+          final licenseClass = DocumentVerificationModal.formatListOrText(
+            details['license_class'],
+          );
+          if (licenseClass.isNotEmpty &&
+              _licenseClassOptions.contains(licenseClass)) {
+            _licenseClass = licenseClass;
+          }
+          final exp = DocumentVerificationModal.normalizeExperienceOption(
+            details['experience_years'],
+            allowZero: licenseClass.isNotEmpty || _isVerified,
+          );
+          if (exp != null) {
+            _experienceYears = exp;
+          }
+          final endorsements = DocumentVerificationModal.formatListOrText(
+            details['endorsements'],
+          );
+          if (_endorsementsController.text.isEmpty && endorsements.isNotEmpty) {
+            _endorsementsController.text = endorsements;
+          }
+          final vehicles = DocumentVerificationModal.formatListOrText(
+            details['vehicle_types'],
+          );
+          if (_vehicleTypesController.text.isEmpty && vehicles.isNotEmpty) {
+            _vehicleTypesController.text = vehicles;
+          }
+
+          String? nullableUrl(dynamic raw) {
+            final s = DocumentVerificationModal.formatListOrText(raw);
+            return s.isEmpty ? null : s;
+          }
+
+          _existingLicenseFrontUrl =
+              nullableUrl(creds['license_front']) ??
+              nullableUrl(creds['license_document']);
+          _existingLicenseBackUrl =
+              nullableUrl(creds['license_back']) ??
+              nullableUrl(creds['license_back_document']);
+          _existingMedicalCardUrl =
+              nullableUrl(creds['medical_card']) ??
+              nullableUrl(creds['medical_card_document']);
+          _existingInsuranceUrl =
+              nullableUrl(creds['insurance']) ??
+              nullableUrl(creds['insurance_document']);
+
+          final pic = (data['profile_picture'] ?? '').toString().trim();
+          if (pic.isNotEmpty) _profilePictureUrl = pic;
+          final code =
+              (data['driver_code'] ?? details['driver_code'] ?? data['id'] ?? '')
                   .toString()
                   .trim();
-          if (_cdlController.text.isEmpty && cdl.isNotEmpty) {
-            _cdlController.text = cdl;
-          }
-          final dotMed =
-              (creds['medical_card_number'] ??
-                      details['medical_card_number'] ??
-                      '')
+          if (code.isNotEmpty) _driverCode = code;
+          final verification = data['verification'] is Map
+              ? Map<String, dynamic>.from(data['verification'] as Map)
+              : <String, dynamic>{};
+          final vStatus =
+              (verification['status'] ?? data['verification_status'] ?? '')
                   .toString()
-                  .trim();
-          if (_dotMedController.text.isEmpty && dotMed.isNotEmpty) {
-            _dotMedController.text = dotMed;
-          }
-          final insurance =
-              (creds['insurance_number'] ?? details['insurance_number'] ?? '')
-                  .toString()
-                  .trim();
-          if (_insuranceController.text.isEmpty && insurance.isNotEmpty) {
-            _insuranceController.text = insurance;
-          }
-          final emergency =
-              (details['emergency_contact'] ??
-                      personal['emergency_contact'] ??
-                      data['emergency_contact'] ??
-                      '')
-                  .toString()
-                  .trim();
-          if (_emergencyController.text.isEmpty && emergency.isNotEmpty) {
-            _emergencyController.text = emergency;
-          }
+                  .toLowerCase();
+          _isVerified =
+              data['is_verified'] == true ||
+              data['is_verified'] == 1 ||
+              vStatus == 'verified' ||
+              vStatus == 'approved';
+          _verificationLabel = _isVerified
+              ? 'Verified Driver'
+              : (vStatus == 'under_review'
+                  ? 'Under Review'
+                  : 'Verification Pending');
         });
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _skeletonController.stop();
+      if (mounted) {
+        setState(() => _isLoadingProfile = false);
+      }
+    }
   }
 
   @override
   void dispose() {
+    _skeletonController.dispose();
     _nameController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
     _addressController.dispose();
-    _cdlController.dispose();
-    _dotMedController.dispose();
-    _insuranceController.dispose();
-    _emergencyController.dispose();
+    _endorsementsController.dispose();
+    _vehicleTypesController.dispose();
     super.dispose();
   }
 
@@ -257,31 +358,32 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
       }
 
       final name = _nameController.text.trim();
-      final email = _emailController.text.trim();
       final address = _addressController.text.trim();
-      final phoneDigits = _phoneController.text.trim().replaceAll(
+      final dialDigits = _selectedCountryCode.replaceAll('+', '');
+      String phoneDigits = _phoneController.text.trim().replaceAll(
         RegExp(r'[\s\-\(\)]'),
         '',
       );
-      final fullPhone = phoneDigits.isEmpty
-          ? ''
-          : phoneDigits.startsWith('+')
-          ? phoneDigits
-          : '$_selectedCountryCode$phoneDigits';
+      if (phoneDigits.startsWith('+$dialDigits')) {
+        phoneDigits = phoneDigits.substring(dialDigits.length + 1);
+      } else if (phoneDigits.startsWith(dialDigits) &&
+          phoneDigits.length > dialDigits.length + 4) {
+        phoneDigits = phoneDigits.substring(dialDigits.length);
+      }
+      final fullPhone = phoneDigits.isEmpty ? '' : '+$dialDigits$phoneDigits';
 
       final fields = <String, String>{
         'full_name': name,
         if (fullPhone.isNotEmpty) 'phone': fullPhone,
-        if (email.isNotEmpty) 'email': email,
         if (address.isNotEmpty) 'current_location': address,
-        if (_cdlController.text.trim().isNotEmpty)
-          'license_number': _cdlController.text.trim(),
-        if (_dotMedController.text.trim().isNotEmpty)
-          'medical_card_number': _dotMedController.text.trim(),
-        if (_insuranceController.text.trim().isNotEmpty)
-          'insurance_number': _insuranceController.text.trim(),
-        if (_emergencyController.text.trim().isNotEmpty)
-          'emergency_contact': _emergencyController.text.trim(),
+        if (_licenseClass != null && _licenseClass!.isNotEmpty)
+          'license_class': _licenseClass!,
+        if (_experienceYears != null && _experienceYears!.isNotEmpty)
+          'experience_years': _experienceYears!,
+        if (_endorsementsController.text.trim().isNotEmpty)
+          'endorsements': _endorsementsController.text.trim(),
+        if (_vehicleTypesController.text.trim().isNotEmpty)
+          'vehicle_types': _vehicleTypesController.text.trim(),
       };
 
       // The backend exposes POST /driver/profile/setup as the only profile
@@ -296,8 +398,22 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
       });
       request.fields.addAll(fields);
 
+      final uploads = <String, UploadedFileInfo?>{
+        'profile_picture': _avatarFile,
+        'license_document': _licenseFrontFile,
+        'license_back_document': _licenseBackFile,
+        'medical_card_document': _medicalCardFile,
+        'insurance_document': _insuranceFile,
+      };
+      for (final entry in uploads.entries) {
+        final info = entry.value;
+        if (info == null) continue;
+        final part = await FileUploadHelper.toMultipartFile(entry.key, info);
+        if (part != null) request.files.add(part);
+      }
+
       final streamed = await request.send().timeout(
-        const Duration(seconds: 30),
+        const Duration(seconds: 90),
       );
       final res = await http.Response.fromStream(streamed);
       if (!mounted) return;
@@ -427,275 +543,6 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     );
   }
 
-  // Document Viewer Preview Modal
-  void _openDocumentPreviewModal({
-    required String title,
-    required String docNumber,
-    required String expiry,
-    required IconData icon,
-  }) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return Container(
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black12,
-                blurRadius: 20,
-                offset: Offset(0, -3),
-              ),
-            ],
-          ),
-          child: SafeArea(
-            child: SingleChildScrollView(
-              physics: const BouncingScrollPhysics(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const SizedBox(height: 12),
-                  Container(
-                    width: 44,
-                    height: 4.5,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFCED0D4),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                    child: Row(
-                      children: [
-                        Icon(icon, color: primaryColor, size: 20),
-                        const SizedBox(width: 8),
-                        Text(
-                          title,
-                          style: const TextStyle(
-                            color: textMain,
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                    child: Column(
-                      children: [
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(18),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFF0F2F5),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: inputBorder, width: 1.5),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Text(
-                                    title.toUpperCase(),
-                                    style: const TextStyle(
-                                      color: primaryColor,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const Row(
-                                    children: [
-                                      Icon(
-                                        Icons.verified_rounded,
-                                        size: 14,
-                                        color: Color(0xFF059669),
-                                      ),
-                                      SizedBox(width: 4),
-                                      Text(
-                                        'VERIFIED',
-                                        style: TextStyle(
-                                          color: Color(0xFF059669),
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 14),
-                              const Divider(color: inputBorder, height: 1),
-                              const SizedBox(height: 14),
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'HOLDER',
-                                        style: TextStyle(
-                                          color: textMuted,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        _nameController.text.trim().isNotEmpty
-                                            ? _nameController.text.trim()
-                                            : 'Driver',
-                                        style: const TextStyle(
-                                          color: textMain,
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'NUMBER',
-                                        style: TextStyle(
-                                          color: textMuted,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                      SizedBox(height: 2),
-                                      Text(
-                                        docNumber,
-                                        style: const TextStyle(
-                                          color: textMain,
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 12),
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'ISSUING AUTH',
-                                        style: TextStyle(
-                                          color: textMuted,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                      SizedBox(height: 2),
-                                      Text(
-                                        'Texas DOT / FMCSA',
-                                        style: TextStyle(
-                                          color: textMain,
-                                          fontSize: 12.5,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'EXPIRES',
-                                        style: TextStyle(
-                                          color: textMuted,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                      SizedBox(height: 2),
-                                      Text(
-                                        expiry,
-                                        style: const TextStyle(
-                                          color: Color(0xFF059669),
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          width: double.infinity,
-                          height: 46,
-                          child: OutlinedButton.icon(
-                            onPressed: () async {
-                              Navigator.pop(ctx);
-                              final file =
-                                  await FileUploadHelper.pickFileOrPhoto(
-                                    context,
-                                    title: 'Upload / Replace $title',
-                                  );
-                              if (file != null && mounted) {
-                                AppToast.success(
-                                  context,
-                                  'Document updated: ${file.name}',
-                                );
-                              }
-                            },
-                            icon: const Icon(
-                              Icons.upload_file_rounded,
-                              size: 16,
-                              color: primaryColor,
-                            ),
-                            label: const Text(
-                              'Upload / Replace Document',
-                              style: TextStyle(
-                                color: primaryColor,
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(
-                                color: primaryColor,
-                                width: 1.2,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -741,14 +588,14 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                     ],
                   ),
                   GestureDetector(
-                    onTap: _isSaving ? null : _saveProfile,
+                    onTap: (_isSaving || _isLoadingProfile) ? null : _saveProfile,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
                         vertical: 7,
                       ),
                       decoration: BoxDecoration(
-                        color: _isSaving
+                        color: (_isSaving || _isLoadingProfile)
                             ? primaryColor.withValues(alpha: 0.6)
                             : primaryColor,
                         borderRadius: BorderRadius.circular(6.0),
@@ -783,9 +630,11 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
               ),
             ),
 
-            // Form Body
+            // Form Body or Loading Skeleton
             Expanded(
-              child: SingleChildScrollView(
+              child: _isLoadingProfile
+                  ? _buildLoadingSkeleton()
+                  : SingleChildScrollView(
                 physics: const BouncingScrollPhysics(),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16.0,
@@ -815,20 +664,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(43),
-                                    child: Image.asset(
-                                      'assets/images/driver_avatar.png',
-                                      fit: BoxFit.cover,
-                                      errorBuilder:
-                                          (context, error, stackTrace) {
-                                            return const Center(
-                                              child: Icon(
-                                                Icons.person_rounded,
-                                                size: 50,
-                                                color: primaryColor,
-                                              ),
-                                            );
-                                          },
-                                    ),
+                                    child: _buildAvatarImage(),
                                   ),
                                 ),
                                 // Camera Edit Button
@@ -843,9 +679,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                                             title: 'Update Profile Photo',
                                           );
                                       if (file != null && context.mounted) {
+                                        setState(() => _avatarFile = file);
                                         AppToast.success(
                                           context,
-                                          'Profile photo updated: ${file.name}',
+                                          'Photo selected (${file.name}). Tap Save to upload.',
                                         );
                                       }
                                     },
@@ -883,18 +720,22 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
-                                const SizedBox(width: 5),
-                                const Icon(
-                                  Icons.verified_rounded,
-                                  color: Color(0xFF0284C7),
-                                  size: 18,
-                                ),
+                                if (_isVerified) ...[
+                                  const SizedBox(width: 5),
+                                  const Icon(
+                                    Icons.verified_rounded,
+                                    color: Color(0xFF0284C7),
+                                    size: 18,
+                                  ),
+                                ],
                               ],
                             ),
                             const SizedBox(height: 3),
-                            const Text(
-                              'CarrierDirect ID: #DRV-84920 • Level 1 Verified Driver',
-                              style: TextStyle(
+                            Text(
+                              _driverCode.isNotEmpty
+                                  ? 'CarrierDirect ID: #DRV-$_driverCode • $_verificationLabel'
+                                  : _verificationLabel,
+                              style: const TextStyle(
                                 color: textMuted,
                                 fontSize: 11.5,
                               ),
@@ -929,24 +770,31 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
                       _buildCustomInputField(
                         label: 'Email Address',
-                        hintText: 'Enter email address',
+                        hintText: 'Registered email',
                         controller: _emailController,
                         icon: Icons.email_outlined,
                         keyboardType: TextInputType.emailAddress,
+                        enabled: false,
+                        isRequired: false,
+                        suffixIcon: const Icon(
+                          Icons.lock_outline_rounded,
+                          size: 17,
+                          color: textMuted,
+                        ),
                       ),
                       const SizedBox(height: 16),
 
                       _buildCustomInputField(
-                        label: 'Home / Base Address',
+                        label: 'Current Location',
                         hintText: 'Enter base address',
                         controller: _addressController,
                         icon: Icons.location_on_outlined,
                       ),
                       const SizedBox(height: 26),
 
-                      // Section 2: License & Compliance Documents
+                      // Section 2: Driver Details & Qualifications (matches verification Step 2)
                       const Text(
-                        'License & Compliance Details',
+                        'Driver Details & Qualifications',
                         style: TextStyle(
                           color: textMain,
                           fontSize: 15,
@@ -955,85 +803,129 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                       ),
                       const SizedBox(height: 14),
 
-                      _buildCustomInputField(
-                        label: 'Commercial Driver License (CDL-A)',
-                        hintText: 'e.g. TX-CDL-89420-A',
-                        controller: _cdlController,
+                      _buildDropdownField(
+                        label: 'License Class',
+                        value: _licenseClass,
+                        hint: 'Select license class (optional)',
+                        options: _licenseClassOptions,
                         icon: Icons.badge_outlined,
-                        suffixIcon: IconButton(
-                          icon: const Icon(
-                            Icons.visibility_outlined,
-                            color: Color(0xFF0284C7),
-                            size: 20,
-                          ),
-                          tooltip: 'View Document',
-                          onPressed: () {
-                            _openDocumentPreviewModal(
-                              title: 'CDL-A Driver License',
-                              docNumber: _cdlController.text,
-                              expiry: 'October 2028',
-                              icon: Icons.badge_outlined,
-                            );
-                          },
-                        ),
+                        onChanged: (v) => setState(() => _licenseClass = v),
+                      ),
+                      const SizedBox(height: 16),
+
+                      _buildDropdownField(
+                        label: 'Years of Experience',
+                        value: _experienceYears,
+                        hint: 'Select experience (optional)',
+                        options: _experienceOptions,
+                        icon: Icons.work_history_outlined,
+                        onChanged: (v) => setState(() => _experienceYears = v),
                       ),
                       const SizedBox(height: 16),
 
                       _buildCustomInputField(
-                        label: 'DOT Medical Certificate',
-                        hintText: 'e.g. DOT-MED-993841',
-                        controller: _dotMedController,
+                        label: 'Endorsements',
+                        hintText: 'e.g. Tanker (N), HazMat (H), Doubles/Triples',
+                        controller: _endorsementsController,
+                        icon: Icons.verified_outlined,
+                        isRequired: false,
+                      ),
+                      const SizedBox(height: 16),
+
+                      _buildCustomInputField(
+                        label: 'Vehicle Types',
+                        hintText: 'e.g. Semi-trailer, Box truck, Flatbed',
+                        controller: _vehicleTypesController,
+                        icon: Icons.local_shipping_outlined,
+                        isRequired: false,
+                      ),
+                      const SizedBox(height: 26),
+
+                      // Section 3: Compliance Documents (matches verification Step 3)
+                      const Text(
+                        'Compliance Documents',
+                        style: TextStyle(
+                          color: textMain,
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+
+                      _buildDocumentUploadCard(
+                        title: 'Driving License (Front)',
+                        subtitle: 'Photo license front (JPG, PNG, PDF)',
+                        icon: Icons.badge_outlined,
+                        file: _licenseFrontFile,
+                        existingUrl: _existingLicenseFrontUrl,
+                        onPick: () async {
+                          final f = await FileUploadHelper.pickFileOrPhoto(
+                            context,
+                            title: 'Upload License Front Side',
+                          );
+                          if (f != null && mounted) {
+                            setState(() => _licenseFrontFile = f);
+                          }
+                        },
+                        onRemove: () => setState(() => _licenseFrontFile = null),
+                      ),
+                      const SizedBox(height: 7),
+                      _buildDocumentUploadCard(
+                        title: 'Driving License (Back)',
+                        subtitle: 'License back with barcode (JPG, PNG, PDF)',
+                        icon: Icons.badge_outlined,
+                        file: _licenseBackFile,
+                        existingUrl: _existingLicenseBackUrl,
+                        onPick: () async {
+                          final f = await FileUploadHelper.pickFileOrPhoto(
+                            context,
+                            title: 'Upload License Back Side',
+                          );
+                          if (f != null && mounted) {
+                            setState(() => _licenseBackFile = f);
+                          }
+                        },
+                        onRemove: () => setState(() => _licenseBackFile = null),
+                      ),
+                      const SizedBox(height: 7),
+                      _buildDocumentUploadCard(
+                        title: 'Medical Certificate',
+                        subtitle: 'DOT Medical Examiner card (JPG, PNG, PDF)',
+                        badge: 'Optional',
                         icon: Icons.medical_services_outlined,
-                        suffixIcon: IconButton(
-                          icon: const Icon(
-                            Icons.visibility_outlined,
-                            color: Color(0xFF0284C7),
-                            size: 20,
-                          ),
-                          tooltip: 'View Document',
-                          onPressed: () {
-                            _openDocumentPreviewModal(
-                              title: 'DOT Medical Certificate',
-                              docNumber: _dotMedController.text,
-                              expiry: 'October 2026',
-                              icon: Icons.medical_services_outlined,
-                            );
-                          },
-                        ),
+                        file: _medicalCardFile,
+                        existingUrl: _existingMedicalCardUrl,
+                        onPick: () async {
+                          final f = await FileUploadHelper.pickFileOrPhoto(
+                            context,
+                            title: 'Upload Medical Certificate',
+                          );
+                          if (f != null && mounted) {
+                            setState(() => _medicalCardFile = f);
+                          }
+                        },
+                        onRemove: () => setState(() => _medicalCardFile = null),
                       ),
-                      const SizedBox(height: 16),
-
-                      _buildCustomInputField(
-                        label: 'Commercial Carrier Insurance',
-                        hintText: 'e.g. INS-POL-49201',
-                        controller: _insuranceController,
+                      const SizedBox(height: 7),
+                      _buildDocumentUploadCard(
+                        title: 'Insurance Document',
+                        subtitle: 'Carrier liability policy (JPG, PNG, PDF)',
+                        badge: 'Optional',
                         icon: Icons.shield_outlined,
-                        suffixIcon: IconButton(
-                          icon: const Icon(
-                            Icons.visibility_outlined,
-                            color: Color(0xFF0284C7),
-                            size: 20,
-                          ),
-                          tooltip: 'View Document',
-                          onPressed: () {
-                            _openDocumentPreviewModal(
-                              title: 'Carrier Insurance Policy',
-                              docNumber: _insuranceController.text,
-                              expiry: 'December 2026',
-                              icon: Icons.shield_outlined,
-                            );
-                          },
-                        ),
+                        file: _insuranceFile,
+                        existingUrl: _existingInsuranceUrl,
+                        onPick: () async {
+                          final f = await FileUploadHelper.pickFileOrPhoto(
+                            context,
+                            title: 'Upload Insurance Document',
+                          );
+                          if (f != null && mounted) {
+                            setState(() => _insuranceFile = f);
+                          }
+                        },
+                        onRemove: () => setState(() => _insuranceFile = null),
                       ),
-                      const SizedBox(height: 16),
-
-                      _buildCustomInputField(
-                        label: 'Emergency Contact',
-                        hintText: 'Name & Phone number',
-                        controller: _emergencyController,
-                        icon: Icons.contact_emergency_outlined,
-                      ),
-                      const SizedBox(height: 32),
+                      const SizedBox(height: 20),
 
                       // Bottom Save Button
                       SizedBox(
@@ -1079,6 +971,314 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     );
   }
 
+  Widget _buildSkeletonBox({
+    required double height,
+    double width = double.infinity,
+    double radius = 12,
+  }) {
+    return AnimatedBuilder(
+      animation: _skeletonController,
+      builder: (context, _) {
+        final color = Color.lerp(
+          const Color(0xFFE2E8F0),
+          const Color(0xFFF1F5F9),
+          _skeletonController.value,
+        )!;
+        return Container(
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(radius),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildLoadingSkeleton() {
+    return SingleChildScrollView(
+      physics: const NeverScrollableScrollPhysics(),
+      padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Center(
+            child: Column(
+              children: [
+                _buildSkeletonBox(height: 86, width: 86, radius: 43),
+                const SizedBox(height: 12),
+                _buildSkeletonBox(height: 18, width: 150, radius: 6),
+                const SizedBox(height: 8),
+                _buildSkeletonBox(height: 12, width: 210, radius: 6),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          _buildSkeletonBox(height: 16, width: 160, radius: 6),
+          const SizedBox(height: 14),
+          for (int i = 0; i < 4; i++) ...[
+            _buildSkeletonBox(height: 12, width: 110, radius: 4),
+            const SizedBox(height: 8),
+            _buildSkeletonBox(height: 50, radius: 12),
+            const SizedBox(height: 16),
+          ],
+          const SizedBox(height: 10),
+          _buildSkeletonBox(height: 16, width: 190, radius: 6),
+          const SizedBox(height: 14),
+          for (int i = 0; i < 3; i++) ...[
+            _buildSkeletonBox(height: 74, radius: 12),
+            const SizedBox(height: 10),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAvatarImage() {
+    if (_avatarFile?.bytes != null) {
+      return Image.memory(_avatarFile!.bytes!, fit: BoxFit.cover);
+    }
+    if (_avatarFile?.path != null && File(_avatarFile!.path!).existsSync()) {
+      return Image.file(File(_avatarFile!.path!), fit: BoxFit.cover);
+    }
+    if (_profilePictureUrl != null && _profilePictureUrl!.isNotEmpty) {
+      return Image.network(
+        _profilePictureUrl!,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => const Center(
+          child: Icon(Icons.person_rounded, size: 50, color: primaryColor),
+        ),
+      );
+    }
+    return const Center(
+      child: Icon(Icons.person_rounded, size: 50, color: primaryColor),
+    );
+  }
+
+  Widget _buildDropdownField({
+    required String label,
+    required String? value,
+    required String hint,
+    required List<String> options,
+    required IconData icon,
+    required ValueChanged<String?> onChanged,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: textLabel,
+          ),
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          initialValue: (value != null && options.contains(value)) ? value : null,
+          isExpanded: true,
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: const TextStyle(color: textMuted, fontSize: 13.5),
+            filled: true,
+            fillColor: inputBg,
+            prefixIcon: Icon(icon, color: primaryColor, size: 18),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 14,
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: inputBorder, width: 1),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: primaryColor, width: 1.5),
+            ),
+          ),
+          items: options
+              .map(
+                (o) => DropdownMenuItem<String>(
+                  value: o,
+                  child: Text(
+                    o,
+                    style: const TextStyle(fontSize: 14, color: textMain),
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDocumentUploadCard({
+    required String title,
+    required String subtitle,
+    String? badge,
+    required IconData icon,
+    required UploadedFileInfo? file,
+    required String? existingUrl,
+    required VoidCallback onPick,
+    required VoidCallback onRemove,
+  }) {
+    final hasFile = file != null;
+    final hasExisting = existingUrl != null && existingUrl.isNotEmpty;
+    final isReady = hasFile || hasExisting;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isReady ? const Color(0xFF86EFAC) : inputBorder,
+          width: 1,
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0A0F172A),
+            blurRadius: 4,
+            offset: Offset(0, 1),
+          ),
+        ],
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: isReady
+                  ? const Color(0xFFECFDF5)
+                  : primaryColor.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              isReady ? Icons.verified_rounded : icon,
+              size: 17,
+              color: isReady ? const Color(0xFF059669) : primaryColor,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        color: textMain,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (badge != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          badge,
+                          style: const TextStyle(
+                            color: textMuted,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 1),
+                if (hasFile)
+                  Text(
+                    'Selected: ${file.name} (Tap Save)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF059669),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                else if (hasExisting)
+                  const Text(
+                    'Uploaded on Server',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Color(0xFF059669),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                else
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: textMuted,
+                      fontSize: 11,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (hasFile)
+            IconButton(
+              onPressed: onRemove,
+              tooltip: 'Remove selected file',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(),
+              icon: const Icon(Icons.close_rounded, size: 17, color: textMuted),
+            )
+          else
+            OutlinedButton(
+              onPressed: onPick,
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                side: BorderSide(
+                  color: hasExisting ? primaryColor : inputBorder,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(6),
+                ),
+              ),
+              child: Text(
+                hasExisting ? 'Replace' : 'Upload',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: hasExisting ? primaryColor : textMain,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   // Input Field with white card fill and light border
   Widget _buildCustomInputField({
     required String label,
@@ -1087,6 +1287,8 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     required IconData icon,
     Widget? suffixIcon,
     TextInputType keyboardType = TextInputType.text,
+    bool isRequired = true,
+    bool enabled = true,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1102,28 +1304,40 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         const SizedBox(height: 8),
         TextFormField(
           controller: controller,
+          enabled: enabled,
+          readOnly: !enabled,
           keyboardType: keyboardType,
-          style: const TextStyle(
-            color: textMain,
+          style: TextStyle(
+            color: enabled ? textMain : textMuted,
             fontSize: 14,
             fontWeight: FontWeight.w500,
           ),
-          validator: (val) {
-            if (val == null || val.trim().isEmpty) {
-              return 'Please enter $label';
-            }
-            return null;
-          },
+          validator: (enabled && isRequired)
+              ? (val) {
+                  if (val == null || val.trim().isEmpty) {
+                    return 'Please enter $label';
+                  }
+                  return null;
+                }
+              : null,
           decoration: InputDecoration(
             hintText: hintText,
             hintStyle: const TextStyle(color: textMuted, fontSize: 13.5),
             filled: true,
-            fillColor: inputBg,
-            prefixIcon: Icon(icon, color: primaryColor, size: 18),
+            fillColor: enabled ? inputBg : const Color(0xFFF1F5F9),
+            prefixIcon: Icon(
+              icon,
+              color: enabled ? primaryColor : textMuted,
+              size: 18,
+            ),
             suffixIcon: suffixIcon,
             contentPadding: const EdgeInsets.symmetric(
               horizontal: 16,
               vertical: 15,
+            ),
+            disabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: inputBorder, width: 1),
             ),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(12),
